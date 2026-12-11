@@ -1,0 +1,7 @@
+node_modules/
+vendor/
+dist/
+src-tauri/target/
+target/
+src-tauri/gen/schemas/
+.DS_Store

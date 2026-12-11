@@ -1,5 +1,6 @@
 node_modules/
 vendor/
+.cargo/config.toml
 dist/
 src-tauri/target/
 target/

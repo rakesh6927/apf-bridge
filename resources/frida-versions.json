@@ -1,0 +1,30 @@
+[
+  {
+    "version": "17.31.1",
+    "platform": "android",
+    "arch": "arm64",
+    "url": "https://github.com/frida/frida/releases/download/17.31.1/frida-server-17.31.1-android-arm64.xz",
+    "sha256": "5ea825e7c352bb883a95acf9a18884655864f10db9428ccf42cc5035b09d04da"
+  },
+  {
+    "version": "17.31.1",
+    "platform": "android",
+    "arch": "arm",
+    "url": "https://github.com/frida/frida/releases/download/17.31.1/frida-server-17.31.1-android-arm.xz",
+    "sha256": "631f4fade35720f04aab9912eca1b06a4fd1f3661a4b7c0f4d5638c18b9d5d63"
+  },
+  {
+    "version": "17.31.1",
+    "platform": "android",
+    "arch": "x86_64",
+    "url": "https://github.com/frida/frida/releases/download/17.31.1/frida-server-17.31.1-android-x86_64.xz",
+    "sha256": "d10054badd8d5558bae804d53611a6021ec47a9a24cc74d59c96c8909c2963d6"
+  },
+  {
+    "version": "17.31.1",
+    "platform": "android",
+    "arch": "x86",
+    "url": "https://github.com/frida/frida/releases/download/17.31.1/frida-server-17.31.1-android-x86.xz",
+    "sha256": "28badd8026a9ac30a534eb396092a6344ba73dea1a8ff7b0626fbd70931482ca"
+  }
+]

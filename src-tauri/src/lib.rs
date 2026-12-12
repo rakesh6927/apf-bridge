@@ -1,4 +1,5 @@
 pub mod adb;
+pub mod frida;
 pub mod http;
 
 use std::net::TcpListener;

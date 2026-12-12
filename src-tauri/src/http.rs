@@ -41,6 +41,13 @@ pub struct AppState {
     /// Override for the PATH used to resolve `adb` (test seam). `None` → the
     /// process PATH, which is what production uses.
     adb_path_env: Option<std::ffi::OsString>,
+    /// Sticky frida-server versions provisioned per serial (serial → version).
+    frida_versions: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Test seam: override the pinned frida manifest (None → the embedded
+    /// `resources/frida-versions.json`). Production never sets this.
+    frida_manifest: Option<String>,
+    /// Test seam: PATH override for resolving `frida-ps` (None → process PATH).
+    frida_ps_path_env: Option<std::ffi::OsString>,
 }
 
 impl AppState {
@@ -49,6 +56,9 @@ impl AppState {
             token,
             paired: adb::PairedDevices::default(),
             adb_path_env: None,
+            frida_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            frida_manifest: None,
+            frida_ps_path_env: None,
         }
     }
 
@@ -59,12 +69,44 @@ impl AppState {
         self
     }
 
+    /// Test seam: override the embedded pinned frida manifest. Production
+    /// never calls this.
+    pub fn with_frida_manifest(mut self, manifest: String) -> Self {
+        self.frida_manifest = Some(manifest);
+        self
+    }
+
+    /// Test seam: pin the PATH used for frida-ps resolution. Production
+    /// never calls this.
+    pub fn with_frida_ps_path_env(mut self, path: std::ffi::OsString) -> Self {
+        self.frida_ps_path_env = Some(path);
+        self
+    }
+
     pub fn token(&self) -> &str {
         &self.token
     }
 
     pub fn paired(&self) -> &adb::PairedDevices {
         &self.paired
+    }
+
+    /// Remember the frida-server version provisioned on `serial` (sticky for
+    /// the app's lifetime).
+    pub fn frida_insert(&self, serial: &str, version: &str) {
+        self.frida_versions
+            .lock()
+            .expect("frida-versions lock")
+            .insert(serial.to_string(), version.to_string());
+    }
+
+    /// The sticky provisioned version for `serial`, if any (this session).
+    pub fn frida_version(&self, serial: &str) -> Option<String> {
+        self.frida_versions
+            .lock()
+            .expect("frida-versions lock")
+            .get(serial)
+            .cloned()
     }
 }
 
@@ -116,6 +158,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/device/pair", post(device_pair))
         .route("/device/connect", post(device_connect))
         .route("/device/disconnect", post(device_disconnect))
+        .route("/frida/provision", post(frida_provision))
+        .route("/frida/status", get(frida_status))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -304,6 +348,157 @@ async fn device_disconnect(
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => adb_error_response(e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Frida routes (R3). All behind the R1 auth middleware.
+// ---------------------------------------------------------------------------
+
+/// Resolve `frida-ps` for this request (state PATH override when pinned,
+/// else the process PATH).
+fn frida_ps_bin(state: &AppState) -> Option<std::path::PathBuf> {
+    let path_env = state
+        .frida_ps_path_env
+        .clone()
+        .or_else(|| std::env::var_os("PATH"));
+    let names: &[&str] = if cfg!(windows) {
+        &["frida-ps.exe", "frida-ps.bat", "frida-ps.cmd"]
+    } else {
+        &["frida-ps"]
+    };
+    adb::resolve_in_path(path_env.as_deref(), names)
+}
+
+#[derive(Deserialize)]
+struct ProvisionRequest {
+    serial: String,
+    /// None → the pinned version from `resources/frida-versions.json`.
+    version: Option<String>,
+}
+
+/// `POST /frida/provision` — runs the whole pipeline and streams NDJSON log
+/// lines (one per step; the last is `done` or `error`). Always 200: the
+/// stream itself carries success or the honest error, so a mid-stream
+/// failure is never reduced to a bare status code.
+async fn frida_provision(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ProvisionRequest>,
+) -> Response {
+    let Some(adb_bin) = adb_bin(&state) else {
+        return adb_not_found_response();
+    };
+    let frida_ps = frida_ps_bin(&state);
+    let manifest = state
+        .frida_manifest
+        .clone()
+        .unwrap_or_else(|| crate::frida::PINNED_MANIFEST.to_string());
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let state2 = state.clone();
+    let serial = body.serial.clone();
+
+    tokio::spawn(async move {
+        let result = crate::frida::provision(
+            &adb_bin,
+            &manifest,
+            &serial,
+            body.version.as_deref(),
+            frida_ps.as_deref(),
+            &tx,
+        )
+        .await;
+        match result {
+            Ok(provisioned) => {
+                // Make the provisioned version sticky for /frida/status.
+                state2.frida_insert(&provisioned.serial, &provisioned.version);
+                let _ = tx
+                    .send(
+                        format!(
+                            "{}\n",
+                            json!({
+                                "step": "done",
+                                "ok": true,
+                                "serial": provisioned.serial,
+                                "version": provisioned.version,
+                                "abi": provisioned.abi,
+                                "device_path": provisioned.device_path,
+                            })
+                        ),
+                    )
+                    .await;
+            }
+            // The pipeline only emits step lines; the error line (with every
+            // detail field) is emitted here, then the stream closes.
+            Err(e) => {
+                let _ = tx.send(format!("{}\n", e.error_line())).await;
+            }
+        }
+    });
+
+    let stream = tokio_stream::StreamExt::map(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+        |line| Ok::<_, std::io::Error>(axum::body::Bytes::from(line)),
+    );
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// `GET /frida/status?serial=<serial>` — the issue's sketch put `serial` in
+/// a GET body; both are accepted (query param wins) so no client choice is
+/// penalized. Running is probed live via `adb shell ps -A`; the version is
+/// the sticky value from a provision performed during this app session.
+async fn frida_status(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let Some(adb_bin) = adb_bin(&state) else {
+        return adb_not_found_response();
+    };
+    let (parts, body) = req.into_parts();
+    let mut serial = serial_from_query(parts.uri.query());
+    if serial.is_none() {
+        // Fallback: `{"serial": ...}` JSON body (the issue's sketch).
+        match axum::body::to_bytes(body, 8192).await {
+            Ok(bytes) => {
+                serial = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("serial")
+                            .and_then(|s| s.as_str().map(str::to_string))
+                    })
+                    .filter(|s| !s.is_empty());
+            }
+            Err(_) => {}
+        }
+    }
+    let Some(serial) = serial else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing_serial" })),
+        )
+            .into_response();
+    };
+    match crate::frida::probe_running(&adb_bin, &serial).await {
+        Ok(pid) => {
+            let version = state.frida_version(&serial);
+            Json(json!({
+                "running": pid.is_some(),
+                "pid": pid,
+                "version": version,
+            }))
+            .into_response()
+        }
+        Err(e) => adb_error_response(e),
+    }
+}
+
+/// Extract `serial` from the `?serial=` query param.
+fn serial_from_query(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    q.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "serial" && !v.is_empty()).then(|| v.to_string())
+    })
 }
 
 #[cfg(test)]

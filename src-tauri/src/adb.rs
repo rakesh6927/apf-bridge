@@ -174,6 +174,22 @@ pub async fn run_timeout(
     args: &[&str],
     limit: std::time::Duration,
 ) -> Result<String, AdbError> {
+    let output = output(bin, args, limit).await?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(AdbError::Command {
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Run adb and return whatever it produced, nonzero exit included.
+pub async fn output(
+    bin: &Path,
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Result<std::process::Output, AdbError> {
     let child = Command::new(bin)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -184,13 +200,7 @@ pub async fn run_timeout(
         // Dropping the future kills the child (kill_on_drop).
         Err(_) => return Err(AdbError::Timeout),
     };
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(AdbError::Command {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
-    }
+    Ok(output)
 }
 
 /// Normalize a host to adb's `host:port` form, defaulting the port to 5555

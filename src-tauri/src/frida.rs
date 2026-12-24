@@ -192,7 +192,7 @@ pub fn lookup<'a>(
     matching_arch
         .into_iter()
         .find(|e| e.version == version)
-        .ok_or_else(|| FridaError::VersionUnknown(version))
+        .ok_or(FridaError::VersionUnknown(version))
 }
 
 /// Parse `getprop ro.product.cpu.abi` output. Only the four ABIs the pinned
@@ -241,7 +241,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// its own trailing newline — HTTP chunks concatenate into one body, so the
 /// newline is what keeps the stream newline-delimited.
 async fn emit(log: &mpsc::Sender<String>, value: serde_json::Value) {
-    let _ = log.send(format!("{}\n", value.to_string())).await;
+    let _ = log.send(format!("{}\n", value)).await;
 }
 
 static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -426,6 +426,7 @@ async fn device_log_tail(adb_bin: &Path, serial: &str) -> String {
 
 /// Full provision pipeline: ABI detect → pinned manifest lookup → download
 /// + SHA-256 verify → extract → adb push → chmod 755 → detached launch →
+///
 /// RPC handshake check. Emits one NDJSON log line per step (and the error
 /// line on any failure) into `log`; returns the provisioned facts so the
 /// caller can make them sticky.

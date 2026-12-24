@@ -67,7 +67,8 @@ fn wait_until_executable(path: &std::path::Path) {
             .stdin(std::process::Stdio::null())
             .output()
         {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+            // 26 = ETXTBSY (the named ErrorKind is newer than our MSRV).
+            Err(e) if e.raw_os_error() == Some(26) => {
                 std::thread::sleep(std::time::Duration::from_millis(5))
             }
             _ => return,
@@ -90,8 +91,7 @@ fn shim_script(kind: &str) -> String {
                   192.168.1.5:5555 device product:raven transport_id:2\n";
     if cfg!(windows) {
         match kind {
-            "ok" => format!(
-                "@echo off\r\n\
+            "ok" => "@echo off\r\n\
                  if \"%1\"==\"devices\" if \"%2\"==\"-l\" (\r\n\
                  echo List of devices attached\r\n\
                  echo R3CNB0XYZ device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:1\r\n\
@@ -114,8 +114,7 @@ fn shim_script(kind: &str) -> String {
                  if \"%1\"==\"disconnect\" (\r\n\
                  exit /b 0\r\n)\r\n\
                  echo unexpected adb args 1>&2\r\n\
-                 exit /b 9\r\n"
-            ),
+                 exit /b 9\r\n".to_string(),
             "empty" => "@echo off\r\n\
                  if \"%1\"==\"devices\" (\r\n\
                  echo List of devices attached\r\n\

@@ -74,7 +74,8 @@ fn wait_until_executable(path: &std::path::Path) {
             .stdin(std::process::Stdio::null())
             .output()
         {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+            // 26 = ETXTBSY (the named ErrorKind is newer than our MSRV).
+            Err(e) if e.raw_os_error() == Some(26) => {
                 std::thread::sleep(std::time::Duration::from_millis(5))
             }
             _ => return,

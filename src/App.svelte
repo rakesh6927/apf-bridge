@@ -3,11 +3,13 @@
   import { invoke } from "@tauri-apps/api/core";
 
   let token = "";
+  let endpoint = "";
   let error = "";
 
   onMount(async () => {
     try {
       token = await invoke("get_token");
+      endpoint = await invoke("get_endpoint");
     } catch (e) {
       error = String(e);
     }
@@ -16,13 +18,13 @@
 
 <main>
   <h1>APF Bridge</h1>
-  <p>HTTP bridge listening on <code>127.0.0.1:17654</code> (localhost only).</p>
+  <p>APF connects to <code>{endpoint}</code> (localhost only).</p>
   <h2>Auth token</h2>
   {#if error}
     <p class="err">{error}</p>
   {:else}
     <p><code class="token">{token}</code></p>
-    <p>Copy this token once into APF to authenticate.</p>
+    <p>Set this as <code>APF_BRIDGE_TOKEN</code> in APF. It changes each time the Bridge starts.</p>
   {/if}
 </main>
 

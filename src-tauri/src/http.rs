@@ -87,6 +87,13 @@ impl AppState {
         &self.token
     }
 
+    /// Resolve adb now (re-resolved per call, so installing adb while the
+    /// Bridge runs is picked up without a restart).
+    pub fn adb_bin(&self) -> Option<std::path::PathBuf> {
+        let path_env = self.adb_path_env.clone().or_else(adb::search_path);
+        adb::resolve_adb(path_env.as_deref())
+    }
+
     pub fn paired(&self) -> &adb::PairedDevices {
         &self.paired
     }
@@ -256,12 +263,8 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Resu
 // Device routes (R2). All behind the R1 auth middleware.
 // ---------------------------------------------------------------------------
 
-/// Resolve adb for this request. Re-resolved per request (with the state's
-/// PATH override when pinned, else the process PATH) so installing adb while
-/// the Bridge runs is picked up without a restart.
 fn adb_bin(state: &AppState) -> Option<std::path::PathBuf> {
-    let path_env = state.adb_path_env.clone().or_else(adb::search_path);
-    adb::resolve_adb(path_env.as_deref())
+    state.adb_bin()
 }
 
 /// The honest `adb_not_found` body. Never silently stubbed as an empty list.

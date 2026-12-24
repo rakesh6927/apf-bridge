@@ -24,7 +24,14 @@ Mirrors APF's invariants: **honest-fail LOUD, never fail open.**
   `401 {"error":"auth_required"}`. Auth runs before routing, so a tokenless
   probe cannot enumerate routes.
 
-## API (v1)
+## APF connection (protocol v1)
+
+APF connects to `ws://127.0.0.1:47821/v1` (`APF_BRIDGE_PORT` to change it) with
+the token from the window as `APF_BRIDGE_TOKEN`. The messages are specified in
+[`docs/protocol-v1.md`](docs/protocol-v1.md). The HTTP API on `17654` below is
+separate.
+
+## HTTP API (v1)
 
 | Route | Auth | Body / response |
 |---|---|---|

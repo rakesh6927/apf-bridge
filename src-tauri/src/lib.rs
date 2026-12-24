@@ -1,7 +1,10 @@
 pub mod adb;
+pub mod consent_gate;
 pub mod frida;
+pub mod handlers;
 pub mod http;
 pub mod proto;
+pub mod ws;
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -21,12 +24,33 @@ pub fn run() {
         }
     };
 
+    let ws_port = match ws::port_from_env() {
+        Ok(p) => p,
+        Err(e) => fatal(&format!("apf-bridge: bad_config: {e}")),
+    };
+    let ws_listener: TcpListener = match http::bind_on(ws_port) {
+        Ok(l) => l,
+        Err(e) => fatal(&format!(
+            "apf-bridge: port_in_use: cannot bind 127.0.0.1:{ws_port}: {e} (no auto-rebind; free the port and restart)"
+        )),
+    };
+    let endpoint = format!("ws://127.0.0.1:{ws_port}{}", proto::v1::PATH);
+
     let token = http::generate_token();
 
     tauri::Builder::default()
         .setup(move |app| {
             let state = Arc::new(http::AppState::new(token.clone()));
             let serve_state = state.clone();
+            let server = ws::Server::new(state.clone(), Arc::new(consent_gate::NoConsentUi));
+            tauri::async_runtime::spawn(async move {
+                let why = match ws::serve(ws_listener, server).await {
+                    Ok(()) => "accept loop ended unexpectedly".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                fatal(&format!("apf-bridge: ws_server_stopped: {why}"));
+            });
+            app.manage(Endpoint(endpoint.clone()));
             tauri::async_runtime::spawn(async move {
                 // A server that stops serving while the UI still shows a token
                 // is a silent failure: surface it LOUD and exit non-zero.
@@ -40,7 +64,7 @@ pub fn run() {
             app.manage(state);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_token])
+        .invoke_handler(tauri::generate_handler![get_token, get_endpoint])
         .run(tauri::generate_context!())
         .expect("error while running apf-bridge");
 }
@@ -64,4 +88,12 @@ fn fatal(msg: &str) -> ! {
 #[tauri::command]
 fn get_token(state: tauri::State<Arc<http::AppState>>) -> String {
     state.token().to_string()
+}
+
+struct Endpoint(String);
+
+/// Tauri command: the WebSocket URL to put in APF's `APF_BRIDGE_URL`.
+#[tauri::command]
+fn get_endpoint(state: tauri::State<Endpoint>) -> String {
+    state.0.clone()
 }

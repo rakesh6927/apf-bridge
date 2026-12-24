@@ -122,6 +122,47 @@ async fn unknown_and_unimplemented_types_are_answered() {
 }
 
 #[cfg(unix)]
+mod ios_over_ws {
+    use super::*;
+    use apf_bridge::ios::Tools;
+
+    const UDID: &str = "00008030-001234567890ABCD";
+
+    async fn client(gate: Arc<dyn ConsentGate>) -> Client {
+        let mocks = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mock-idevice");
+        let app = AppState::new(TOKEN.into())
+            .with_adb_path_env("/nonexistent".into())
+            .with_ios_tools(Tools::resolve(Some(mocks.as_ref())));
+        connect(start(app, gate).await, Some(TOKEN)).await
+    }
+
+    #[tokio::test]
+    async fn device_list_merges_ios_and_info_is_served() {
+        let mut c = client(Arc::new(NoConsentUi)).await;
+        let list = call(&mut c, "device.list", json!({})).await;
+        assert_eq!(list["payload"]["devices"][0]["platform"], "ios");
+        assert_eq!(list["payload"]["sources"]["libimobile"]["available"], true);
+        let info = call(&mut c, "ios.info", json!({ "udid": UDID })).await;
+        assert_eq!(info["payload"]["os_version"], "17.4.1");
+        let trust = call(&mut c, "ios.trust", json!({ "udid": UDID })).await;
+        assert_eq!(trust["payload"]["trust_state"], "trusted");
+        let bad = call(&mut c, "ios.info", json!({ "udid": "a;b" })).await;
+        assert_eq!(bad["payload"]["details"]["udid"], "a;b");
+    }
+
+    #[tokio::test]
+    async fn the_app_list_needs_consent() {
+        let mut c = client(Arc::new(NoConsentUi)).await;
+        let denied = call(&mut c, "ios.apps", json!({ "udid": UDID })).await;
+        assert_eq!(denied["payload"]["code"], "not_authorized");
+        drop(c);
+        let mut c = client(Arc::new(AllowAll)).await;
+        let apps = call(&mut c, "ios.apps", json!({ "udid": UDID })).await;
+        assert_eq!(apps["payload"]["apps"][0]["bundle_id"], "com.example.app");
+    }
+}
+
+#[cfg(unix)]
 mod shell {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

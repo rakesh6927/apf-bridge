@@ -1,0 +1,5 @@
+#!/bin/sh
+cat <<'OUT'
+CFBundleIdentifier, CFBundleVersion, CFBundleDisplayName
+com.example.app, "42", "Example, the App"
+OUT

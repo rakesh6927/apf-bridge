@@ -36,6 +36,8 @@ pub const PROTOCOL_VERSION: &str = "v1";
 /// copy it into APF once.
 pub struct AppState {
     token: String,
+    /// libimobiledevice binaries, resolved once at startup.
+    ios: crate::ios::Tools,
     /// Sticky wireless serials connected via `POST /device/connect`.
     paired: adb::PairedDevices,
     /// Override for the PATH used to resolve `adb` (test seam). `None` → the
@@ -54,6 +56,7 @@ impl AppState {
     pub fn new(token: String) -> Self {
         Self {
             token,
+            ios: crate::ios::Tools::resolve(adb::search_path().as_deref()),
             paired: adb::PairedDevices::default(),
             adb_path_env: None,
             frida_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -81,6 +84,16 @@ impl AppState {
     pub fn with_frida_ps_path_env(mut self, path: std::ffi::OsString) -> Self {
         self.frida_ps_path_env = Some(path);
         self
+    }
+
+    /// Test seam: use these iOS tools instead of the ones found at startup.
+    pub fn with_ios_tools(mut self, tools: crate::ios::Tools) -> Self {
+        self.ios = tools;
+        self
+    }
+
+    pub fn ios(&self) -> &crate::ios::Tools {
+        &self.ios
     }
 
     pub fn token(&self) -> &str {

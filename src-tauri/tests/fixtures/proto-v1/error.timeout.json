@@ -1,0 +1,1 @@
+{"id":"req-11","type":"error","payload":{"code":"timeout","message":"operation timed out","details":{"op":"device.shell","elapsed_ms":30000}}}

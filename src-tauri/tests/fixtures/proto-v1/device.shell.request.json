@@ -1,0 +1,1 @@
+{"id":"req-3","type":"device.shell","payload":{"udid":"emulator-5554","argv":["getprop","ro.build.version.release"]}}

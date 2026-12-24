@@ -1,0 +1,1 @@
+{"id":"req-6","type":"frida.script.load","payload":{"session_id":"sess-1","script_id":"script-1","source":"Java.perform(function(){});"}}

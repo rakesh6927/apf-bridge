@@ -1,0 +1,1 @@
+{"id":null,"type":"event.frida.message","payload":{"session_id":"sess-1","script_id":"script-1","level":"send","payload":{"url":"https://example.test"},"data":null}}

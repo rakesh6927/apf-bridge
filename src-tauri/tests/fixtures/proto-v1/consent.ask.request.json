@@ -1,0 +1,1 @@
+{"id":"req-8","type":"consent.ask","payload":{"capability":"frida.spawn","udid":"emulator-5554","summary":"APF wants to spawn com.example.app","details":{"duration_s":300},"scope":"once"}}

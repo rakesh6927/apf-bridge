@@ -1,0 +1,1 @@
+{"id":"req-4","type":"frida.attach","payload":{"udid":"emulator-5554","target":{"pid":1234}}}

@@ -1,0 +1,1 @@
+{"id":null,"type":"event.device.changed","payload":{"change":"connected","device":{"udid":"emulator-5554","platform":"android","name":"Pixel 7","model":"Pixel 7","os_version":"14.0","trust_state":"trusted","connection":"usb","capabilities":["adb","frida"]}}}

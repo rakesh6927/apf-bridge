@@ -69,6 +69,9 @@ Nothing is silently dropped, and an empty success is never used to mean failure.
 | `device.subscribe` | `device.subscribe.result`, then `event.device.changed` | Hotplug |
 | `device.unsubscribe` | `device.unsubscribe.result` | Stop hotplug events |
 | `device.shell` | `device.shell.result` | Run a shell command on an Android device (consent-gated) |
+| `ios.info` | `ios.info.result` | Name, model, OS version and raw keys of one iOS device |
+| `ios.trust` | `ios.trust.result` | Pairing state of one iOS device |
+| `ios.apps` | `ios.apps.result` | Installed apps (consent-gated, `device.read`) |
 | `frida.attach` | `frida.attach.result` | Attach to a running process |
 | `frida.spawn` | `frida.spawn.result` | Spawn and attach |
 | `frida.script.load` | `frida.script.load.result`, then `event.frida.message` | Load a script |
@@ -98,6 +101,18 @@ field in v1) because the APF client already reads it.
 `adb shell` joins `argv` with spaces and the **device** shell interprets the
 result, so `argv` is not an injection boundary on the device. The operator
 consents to the joined command string. Every call is consent-gated.
+
+### ios.*
+
+Request `{ "udid": "..." }`. A UDID is `8hex-16hex`, 40 hex or 25 hex characters;
+anything else is `bad_request` with the value echoed in `details.udid`.
+
+- `ios.info.result`: `{ "name", "model", "os_version", "raw": {} }`
+- `ios.trust.result`: `{ "trust_state" }`
+- `ios.apps.result`: `{ "apps": [{ "bundle_id", "version", "name" }] }`
+
+In `device.list`, `sources.libimobile.reason` is `tool_missing`,
+`windows_driver_missing`, `timeout` or the failing tool's message.
 
 ### frida.*
 

@@ -262,6 +262,39 @@ impl ErrorBody {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosUdid {
+    pub udid: String,
+}
+
+/// Same shape as [`IosUdid`]; separate so the catalog reads clearly.
+pub type IosApps = IosUdid;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosInfoResult {
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub os_version: Option<String>,
+    pub raw: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosTrustResult {
+    pub trust_state: TrustState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosApp {
+    pub bundle_id: String,
+    pub version: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosAppsResult {
+    pub apps: Vec<IosApp>,
+}
+
 /// Every v1 message, adjacently tagged as `{"type": ..., "payload": ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
@@ -282,6 +315,18 @@ pub enum Message {
     DeviceShell(DeviceShell),
     #[serde(rename = "device.shell.result")]
     DeviceShellResult(DeviceShellResult),
+    #[serde(rename = "ios.info")]
+    IosInfo(IosUdid),
+    #[serde(rename = "ios.info.result")]
+    IosInfoResult(IosInfoResult),
+    #[serde(rename = "ios.trust")]
+    IosTrust(IosUdid),
+    #[serde(rename = "ios.trust.result")]
+    IosTrustResult(IosTrustResult),
+    #[serde(rename = "ios.apps")]
+    IosApps(IosApps),
+    #[serde(rename = "ios.apps.result")]
+    IosAppsResult(IosAppsResult),
     #[serde(rename = "frida.attach")]
     FridaAttach(FridaAttach),
     #[serde(rename = "frida.attach.result")]
@@ -336,6 +381,7 @@ fn required_fields(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "device.list" | "device.subscribe" | "device.unsubscribe" => &[],
         "device.shell" => &["udid", "argv"],
+        "ios.info" | "ios.trust" | "ios.apps" => &["udid"],
         "frida.attach" | "frida.spawn" => &["udid", "target"],
         "frida.script.load" => &["session_id", "script_id", "source"],
         "frida.script.unload" => &["session_id", "script_id"],

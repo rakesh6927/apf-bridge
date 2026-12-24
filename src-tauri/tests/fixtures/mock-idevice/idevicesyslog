@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "[connected:$2]"
+echo "Dec 24 10:00:00 iPhone app[1] <Notice>: hello"

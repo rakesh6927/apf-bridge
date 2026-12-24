@@ -3,6 +3,7 @@ pub mod consent_gate;
 pub mod frida;
 pub mod handlers;
 pub mod http;
+pub mod ios;
 pub mod proto;
 pub mod ws;
 

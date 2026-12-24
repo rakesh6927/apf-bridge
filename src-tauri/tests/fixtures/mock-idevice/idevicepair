@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$2" in
+  00008030-*) echo "SUCCESS: Validated pairing with device $2"; exit 0 ;;
+  *) echo "ERROR: Please accept the trust dialog on the screen of device $2, then attempt to pair again."; exit 1 ;;
+esac

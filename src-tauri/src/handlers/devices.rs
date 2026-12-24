@@ -83,15 +83,15 @@ async fn android(server: &Server) -> (Vec<DeviceEntry>, SourceStatus) {
 }
 
 pub async fn list(server: &Server) -> DeviceListResult {
-    let (devices, adb) = android(server).await;
+    let ((mut devices, adb), (ios_devices, libimobile)) =
+        tokio::join!(android(server), super::ios::list(server));
+    devices.extend(ios_devices);
     let mut result = DeviceListResult {
         devices,
         ..Default::default()
     };
     result.sources.insert("adb".into(), adb);
-    result
-        .sources
-        .insert("libimobile".into(), status(Some("not_implemented".into())));
+    result.sources.insert("libimobile".into(), libimobile);
     result
 }
 

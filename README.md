@@ -35,6 +35,8 @@ Mirrors APF's invariants: **honest-fail LOUD, never fail open.**
 | `POST /device/pair` | Bearer | `{"host","code"}` → `{"ok","host_port","error?"}` |
 | `POST /device/connect` | Bearer | `{"host"}` → `{"ok","serial?","error?"}` (verified via a follow-up `adb devices`) |
 | `POST /device/disconnect` | Bearer | `{"serial"}` → `{"ok":true}` |
+| `POST /frida/provision` | Bearer | `{"serial","version?"}` → NDJSON step stream, ends with `done` or `error` |
+| `GET /frida/status` | Bearer | `?serial=` (or `{"serial"}` body) → `{"running","pid?","version?"}` |
 
 The adb routes shell out to `adb` on PATH (never a shell string). If `adb`
 is missing, every route returns
@@ -43,7 +45,16 @@ silent empty result. A nonzero adb exit surfaces the process stderr
 **verbatim**. Zero devices → `{"devices":[]}`. Successful connects are
 remembered (sticky serials) for the app's lifetime.
 
-Frida routes (`/frida/*`) land in R3 — see the APF issues.
+Frida provisioning (`POST /frida/provision`) runs the full pipeline —
+ABI detect (`getprop ro.product.cpu.abi`), pinned-manifest lookup
+(`resources/frida-versions.json`, embedded at compile time), download with
+**SHA-256 verified while streaming** (partial file deleted on any failure,
+`frida_checksum_mismatch` carries expected/actual), xz extract, `adb push`
+to `/data/local/tmp/frida-server-<version>`, `chmod 755`, detached
+`nohup` launch, and an RPC handshake check (`frida-ps -D <serial>`, 5s
+timeout → `frida_rpc_timeout` with the device log tail attached).
+Unsupported ABIs and unpinned versions are honest errors — no guess, no
+fallback. Each log line is newline-delimited JSON.
 
 ## Development
 

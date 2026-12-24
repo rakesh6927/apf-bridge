@@ -84,17 +84,13 @@ impl PairedDevices {
     }
 }
 
-/// Locate the `adb` executable by scanning `PATH`. Injectable (tests pass a
-/// fake PATH / a shim directory); the HTTP layer passes the process PATH.
-pub fn resolve_adb(path_env: Option<&OsStr>) -> Option<PathBuf> {
+/// Locate an executable with any of `names` by scanning `PATH`. Injectable
+/// (tests pass a fake PATH / a shim directory); the HTTP layer passes the
+/// process PATH.
+pub fn resolve_in_path(path_env: Option<&OsStr>, names: &[&str]) -> Option<PathBuf> {
     let path = path_env?;
-    let candidates: &[&str] = if cfg!(windows) {
-        &["adb.exe", "adb.bat", "adb.cmd"]
-    } else {
-        &["adb"]
-    };
     for dir in std::env::split_paths(path) {
-        for name in candidates {
+        for name in names {
             let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -102,6 +98,16 @@ pub fn resolve_adb(path_env: Option<&OsStr>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Locate the `adb` executable by scanning `PATH`.
+pub fn resolve_adb(path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["adb.exe", "adb.bat", "adb.cmd"]
+    } else {
+        &["adb"]
+    };
+    resolve_in_path(path_env, names)
 }
 
 /// Platform-specific hint returned with `adb_not_found` so the operator can
@@ -118,7 +124,8 @@ pub fn install_hint() -> &'static str {
 
 /// Run adb with argv and return stdout on exit 0. Nonzero exit → stderr
 /// verbatim in [`AdbError::Command`]. argv array only — never a shell string.
-async fn run(bin: &Path, args: &[&str]) -> Result<String, AdbError> {
+/// Public so the frida provisioning pipeline reuses the same honest adb lane.
+pub async fn run(bin: &Path, args: &[&str]) -> Result<String, AdbError> {
     let output = Command::new(bin)
         .args(args)
         .output()

@@ -148,7 +148,7 @@ mod shell {
         // Wait out ETXTBSY from a concurrent fork holding the write handle.
         while std::process::Command::new(&adb)
             .output()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy)
+            .is_err_and(|e| e.raw_os_error() == Some(26))
         {}
         (dir, marker)
     }

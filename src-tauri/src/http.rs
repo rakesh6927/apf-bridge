@@ -15,6 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use crate::adb;
 use rand::rngs::OsRng;
 use rand::TryRngCore;
 use serde::Deserialize;
@@ -35,15 +36,35 @@ pub const PROTOCOL_VERSION: &str = "v1";
 /// copy it into APF once.
 pub struct AppState {
     token: String,
+    /// Sticky wireless serials connected via `POST /device/connect`.
+    paired: adb::PairedDevices,
+    /// Override for the PATH used to resolve `adb` (test seam). `None` → the
+    /// process PATH, which is what production uses.
+    adb_path_env: Option<std::ffi::OsString>,
 }
 
 impl AppState {
     pub fn new(token: String) -> Self {
-        Self { token }
+        Self {
+            token,
+            paired: adb::PairedDevices::default(),
+            adb_path_env: None,
+        }
+    }
+
+    /// Test seam: pin the PATH used for adb resolution instead of the
+    /// process PATH. Production never calls this.
+    pub fn with_adb_path_env(mut self, path: std::ffi::OsString) -> Self {
+        self.adb_path_env = Some(path);
+        self
     }
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    pub fn paired(&self) -> &adb::PairedDevices {
+        &self.paired
     }
 }
 
@@ -91,6 +112,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     let protected = Router::new()
         .route("/v1/info", get(info))
+        .route("/device/list", get(device_list))
+        .route("/device/pair", post(device_pair))
+        .route("/device/connect", post(device_connect))
+        .route("/device/disconnect", post(device_disconnect))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -172,6 +197,113 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
 pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     axum::serve(listener, build_router(state)).await
+}
+
+// ---------------------------------------------------------------------------
+// Device routes (R2). All behind the R1 auth middleware.
+// ---------------------------------------------------------------------------
+
+/// Resolve adb for this request. Re-resolved per request (with the state's
+/// PATH override when pinned, else the process PATH) so installing adb while
+/// the Bridge runs is picked up without a restart.
+fn adb_bin(state: &AppState) -> Option<std::path::PathBuf> {
+    let path_env = state
+        .adb_path_env
+        .clone()
+        .or_else(|| std::env::var_os("PATH"));
+    adb::resolve_adb(path_env.as_deref())
+}
+
+/// The honest `adb_not_found` body. Never silently stubbed as an empty list.
+fn adb_not_found_response() -> Response {
+    Json(json!({
+        "error": "adb_not_found",
+        "install_hint": adb::install_hint(),
+    }))
+    .into_response()
+}
+
+/// Map an adb failure to its honest HTTP body. Nonzero adb exits carry the
+/// stderr verbatim — no reinterpretation, no prettier paraphrase.
+fn adb_error_response(err: adb::AdbError) -> Response {
+    match err {
+        adb::AdbError::NotFound => adb_not_found_response(),
+        adb::AdbError::Command { stderr } => Json(json!({
+            "error": "adb_error",
+            "stderr": stderr,
+        }))
+        .into_response(),
+        adb::AdbError::Spawn(e) => Json(json!({
+            "error": "adb_spawn_failed",
+            "detail": e.to_string(),
+        }))
+        .into_response(),
+    }
+}
+
+async fn device_list(State(state): State<Arc<AppState>>) -> Response {
+    let Some(bin) = adb_bin(&state) else {
+        return adb_not_found_response();
+    };
+    match adb::list_devices(&bin).await {
+        Ok(devices) => Json(json!({ "devices": devices })).into_response(),
+        Err(e) => adb_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairRequest {
+    host: String,
+    code: String,
+}
+
+async fn device_pair(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PairRequest>,
+) -> Response {
+    let Some(bin) = adb_bin(&state) else {
+        return adb_not_found_response();
+    };
+    match adb::pair(&bin, &body.host, &body.code).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => adb_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConnectRequest {
+    host: String,
+}
+
+async fn device_connect(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ConnectRequest>,
+) -> Response {
+    let Some(bin) = adb_bin(&state) else {
+        return adb_not_found_response();
+    };
+    match adb::connect(&bin, &body.host, state.paired()).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => adb_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DisconnectRequest {
+    serial: String,
+}
+
+async fn device_disconnect(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DisconnectRequest>,
+) -> Response {
+    let Some(bin) = adb_bin(&state) else {
+        return adb_not_found_response();
+    };
+    match adb::disconnect(&bin, &body.serial, state.paired()).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => adb_error_response(e),
+    }
 }
 
 #[cfg(test)]

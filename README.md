@@ -31,8 +31,19 @@ Mirrors APF's invariants: **honest-fail LOUD, never fail open.**
 | `GET /health` | none | `{"ok":true,"version":"<pkg version>","protocol":"v1"}` |
 | `POST /auth` | none | `{"token":"<hex>"}` → `{"ok":true,"token":"<hex>"}` (401 on mismatch) |
 | `GET /v1/info` | Bearer | bridge name/version/protocol |
+| `GET /device/list` | Bearer | `{"devices":[{serial,transport,state,model}]}` |
+| `POST /device/pair` | Bearer | `{"host","code"}` → `{"ok","host_port","error?"}` |
+| `POST /device/connect` | Bearer | `{"host"}` → `{"ok","serial?","error?"}` (verified via a follow-up `adb devices`) |
+| `POST /device/disconnect` | Bearer | `{"serial"}` → `{"ok":true}` |
 
-Device routes (`/device/*`, `/frida/*`) land in R2/R3 — see the APF issues.
+The adb routes shell out to `adb` on PATH (never a shell string). If `adb`
+is missing, every route returns
+`{"error":"adb_not_found","install_hint":"<platform-specific>"}` — never a
+silent empty result. A nonzero adb exit surfaces the process stderr
+**verbatim**. Zero devices → `{"devices":[]}`. Successful connects are
+remembered (sticky serials) for the app's lifetime.
+
+Frida routes (`/frida/*`) land in R3 — see the APF issues.
 
 ## Development
 

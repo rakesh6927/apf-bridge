@@ -123,6 +123,21 @@ fn shim_script(kind: &str) -> String {
                  echo unexpected adb args 1>&2\r\n\
                  exit /b 9\r\n"
                 .to_string(),
+            "connect_liar" => "@echo off\r\n\
+                 if \"%1\"==\"devices\" (\r\n\
+                 echo List of devices attached\r\n\
+                 exit /b 0\r\n)\r\n\
+                 if \"%1\"==\"connect\" (\r\n\
+                 echo failed to connect to '192.168.1.5:5555': Connection refused\r\n\
+                 exit /b 0\r\n)\r\n\
+                 exit /b 9\r\n"
+                .to_string(),
+            "pair_liar" => "@echo off\r\n\
+                 if \"%1\"==\"pair\" (\r\n\
+                 echo Failed: pairing rejected\r\n\
+                 exit /b 0\r\n)\r\n\
+                 exit /b 9\r\n"
+                .to_string(),
             _ => panic!("unknown shim kind {kind}"),
         }
     } else {
@@ -175,6 +190,23 @@ fn shim_script(kind: &str) -> String {
                  echo \"unexpected adb args\" >&2\n\
                  exit 9\n\
                  fi\n"
+                .to_string(),
+            "connect_liar" => "#!/bin/sh\n\
+                 if [ \"$1\" = \"devices\" ]; then\n\
+                 printf 'List of devices attached\n'\n\
+                 elif [ \"$1\" = \"connect\" ]; then\n\
+                 echo \"failed to connect to '192.168.1.5:5555': Connection refused\"\n\
+                 exit 0\n\
+                 else\n\
+                 exit 9\n\
+                 fi\n"
+                .to_string(),
+            "pair_liar" => "#!/bin/sh\n\
+                 if [ \"$1\" = \"pair\" ]; then\n\
+                 echo \"Failed: pairing rejected\"\n\
+                 exit 0\n\
+                 fi\n\
+                 exit 9\n"
                 .to_string(),
             _ => panic!("unknown shim kind {kind}"),
         }
@@ -242,7 +274,7 @@ async fn device_list_without_adb_is_adb_not_found_with_hint() {
     let empty = std::ffi::OsString::new();
     let state = Arc::new(AppState::new(TOKEN.into()).with_adb_path_env(empty));
     let (status, v) = run(state, get("/device/list")).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "an error must not be a 2xx");
     assert_eq!(v["error"], "adb_not_found");
     assert!(
         v["install_hint"].as_str().is_some_and(|s| !s.is_empty()),
@@ -286,8 +318,8 @@ async fn device_pair_failure_surfaces_stderr_verbatim() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["ok"], false);
     assert_eq!(
-        v["error"],
-        "error: invalid pairing code\n",
+        v["error"].as_str().unwrap().trim_end(),
+        "error: invalid pairing code",
         "adb stderr must be carried verbatim, not reinterpreted"
     );
 }
@@ -338,8 +370,8 @@ async fn device_connect_failure_is_not_ok_and_reports_stderr() {
         "a failed connect must not invent a serial"
     );
     assert_eq!(
-        v["error"],
-        "error: cannot connect to 192.168.1.5:5555: connection refused\n",
+        v["error"].as_str().unwrap().trim_end(),
+        "error: cannot connect to 192.168.1.5:5555: connection refused",
         "stderr verbatim"
     );
     assert!(
@@ -376,4 +408,52 @@ async fn connect_then_disconnect_round_trip_through_sticky_state() {
         !state.paired().contains("192.168.1.5:5555"),
         "sticky serial dropped on disconnect"
     );
+}
+
+#[tokio::test]
+async fn connect_exit_zero_liar_is_not_ok_and_carries_adb_stdout() {
+    // `adb connect` exits 0 while failing and prints the failure on STDOUT.
+    let shim = Shim::new("connect_liar");
+    let state = Arc::new(AppState::new(TOKEN.into()).with_adb_path_env(shim.path_env()));
+    let (_, v) = run(
+        state.clone(),
+        post("/device/connect", r#"{"host":"192.168.1.5:5555"}"#),
+    )
+    .await;
+    assert_eq!(v["ok"], false);
+    assert!(v.get("serial").is_none());
+    assert!(
+        v["error"].as_str().unwrap().contains("failed to connect to"),
+        "the cause must be surfaced, got {v}"
+    );
+    assert!(!state.paired().contains("192.168.1.5:5555"));
+}
+
+#[tokio::test]
+async fn pair_exit_zero_without_success_line_is_not_ok() {
+    let shim = Shim::new("pair_liar");
+    let state = Arc::new(AppState::new(TOKEN.into()).with_adb_path_env(shim.path_env()));
+    let (_, v) = run(
+        state,
+        post("/device/pair", r#"{"host":"127.0.0.1:5555","code":"123456"}"#),
+    )
+    .await;
+    assert_eq!(v["ok"], false, "no 'Successfully paired' line -> never a fabricated success");
+    assert!(v["error"].as_str().unwrap().contains("Failed: pairing rejected"));
+}
+
+#[tokio::test]
+async fn option_like_arguments_are_rejected_before_any_spawn() {
+    let shim = Shim::new("ok");
+    let state = Arc::new(AppState::new(TOKEN.into()).with_adb_path_env(shim.path_env()));
+    for (uri, body) in [
+        ("/device/connect", r#"{"host":"-a"}"#),
+        ("/device/pair", r#"{"host":"--help","code":"1"}"#),
+        ("/device/pair", r#"{"host":"1.2.3.4:5","code":"-1"}"#),
+        ("/device/disconnect", r#"{"serial":"-s"}"#),
+    ] {
+        let (status, v) = run(state.clone(), post(uri, body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+        assert_eq!(v["error"], "invalid_argument");
+    }
 }

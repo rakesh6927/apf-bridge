@@ -141,7 +141,16 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// can honest-fail LOUD (`port_in_use`, non-zero exit). Never retries, never
 /// falls back to another port or address.
 pub fn try_bind() -> std::io::Result<TcpListener> {
-    TcpListener::bind(SocketAddr::new(BIND_HOST.into(), PORT))
+    bind_on(PORT)
+}
+
+/// Bind loopback-only on `port` (0 = ephemeral, used by the real-socket test).
+/// The socket is set non-blocking because tokio's `from_std` requires it; a
+/// blocking one can pin a runtime worker inside `accept`.
+pub fn bind_on(port: u16) -> std::io::Result<TcpListener> {
+    let l = TcpListener::bind(SocketAddr::new(BIND_HOST.into(), port))?;
+    l.set_nonblocking(true)?;
+    Ok(l)
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -251,20 +260,20 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Resu
 /// PATH override when pinned, else the process PATH) so installing adb while
 /// the Bridge runs is picked up without a restart.
 fn adb_bin(state: &AppState) -> Option<std::path::PathBuf> {
-    let path_env = state
-        .adb_path_env
-        .clone()
-        .or_else(|| std::env::var_os("PATH"));
+    let path_env = state.adb_path_env.clone().or_else(adb::search_path);
     adb::resolve_adb(path_env.as_deref())
 }
 
 /// The honest `adb_not_found` body. Never silently stubbed as an empty list.
 fn adb_not_found_response() -> Response {
-    Json(json!({
-        "error": "adb_not_found",
-        "install_hint": adb::install_hint(),
-    }))
-    .into_response()
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "adb_not_found",
+            "install_hint": adb::install_hint(),
+        })),
+    )
+        .into_response()
 }
 
 /// Map an adb failure to its honest HTTP body. Nonzero adb exits carry the
@@ -272,16 +281,26 @@ fn adb_not_found_response() -> Response {
 fn adb_error_response(err: adb::AdbError) -> Response {
     match err {
         adb::AdbError::NotFound => adb_not_found_response(),
-        adb::AdbError::Command { stderr } => Json(json!({
-            "error": "adb_error",
-            "stderr": stderr,
-        }))
-        .into_response(),
-        adb::AdbError::Spawn(e) => Json(json!({
-            "error": "adb_spawn_failed",
-            "detail": e.to_string(),
-        }))
-        .into_response(),
+        adb::AdbError::Command { stderr } => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "adb_error", "stderr": stderr })),
+        )
+            .into_response(),
+        adb::AdbError::Spawn(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "adb_spawn_failed", "detail": e.to_string() })),
+        )
+            .into_response(),
+        adb::AdbError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "error": "adb_timeout" })),
+        )
+            .into_response(),
+        adb::AdbError::InvalidArg(detail) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_argument", "detail": detail })),
+        )
+            .into_response(),
     }
 }
 
@@ -468,7 +487,13 @@ async fn frida_status(State(state): State<Arc<AppState>>, req: Request) -> Respo
                     })
                     .filter(|s| !s.is_empty());
             }
-            Err(_) => {}
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "unreadable_body", "detail": e.to_string() })),
+                )
+                    .into_response();
+            }
         }
     }
     let Some(serial) = serial else {
@@ -497,8 +522,30 @@ fn serial_from_query(query: Option<&str>) -> Option<String> {
     let q = query?;
     q.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        (k == "serial" && !v.is_empty()).then(|| v.to_string())
+        if k != "serial" || v.is_empty() {
+            return None;
+        }
+        percent_decode(v)
     })
+}
+
+/// Decode `%XX` escapes (e.g. `192.168.1.5%3A5555` → `192.168.1.5:5555`).
+/// Malformed escapes or non-UTF-8 → `None` (reported as missing, never guessed).
+fn percent_decode(v: &str) -> Option<String> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]

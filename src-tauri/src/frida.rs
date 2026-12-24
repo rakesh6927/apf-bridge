@@ -20,8 +20,11 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -35,6 +38,9 @@ pub const PINNED_MANIFEST: &str = include_str!("../../resources/frida-versions.j
 
 /// How long the RPC handshake may take before we call it a timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A ~50-100MB push over wireless adb needs far more than the default adb bound.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Deserialize)]
 pub struct ManifestEntry {
@@ -81,6 +87,14 @@ pub enum FridaError {
     RpcTimeout { log_tail: String },
     /// RPC handshake answered but produced no process list.
     RpcFailed(String),
+    /// Another provision for the same serial is already in flight.
+    Busy(String),
+    /// A frida-server is already running on the device (pid). Pushing over a
+    /// running binary fails ("Text file busy") and an old server could answer
+    /// the RPC check — either would read as a false success. Stop it first.
+    AlreadyRunning(String),
+    /// Host temp workspace could not be created.
+    Workspace(String),
 }
 
 impl FridaError {
@@ -99,7 +113,23 @@ impl FridaError {
                 adb::AdbError::NotFound => serde_json::json!({
                     "step": "error", "error": "adb_not_found",
                 }),
+                adb::AdbError::Timeout => serde_json::json!({
+                    "step": "error", "error": "adb_timeout",
+                }),
+                adb::AdbError::InvalidArg(detail) => serde_json::json!({
+                    "step": "error", "error": "invalid_argument", "detail": detail,
+                }),
             },
+            FridaError::Busy(serial) => serde_json::json!({
+                "step": "error", "error": "frida_provision_busy", "serial": serial,
+            }),
+            FridaError::AlreadyRunning(pid) => serde_json::json!({
+                "step": "error", "error": "frida_server_already_running", "pid": pid,
+                "detail": "stop the running frida-server on the device, then provision again",
+            }),
+            FridaError::Workspace(detail) => serde_json::json!({
+                "step": "error", "error": "frida_workspace_failed", "detail": detail,
+            }),
             FridaError::AbiUnsupported(abi) => serde_json::json!({
                 "step": "error", "error": "frida_abi_unsupported", "abi": abi,
             }),
@@ -162,7 +192,7 @@ pub fn lookup<'a>(
     matching_arch
         .into_iter()
         .find(|e| e.version == version)
-        .ok_or_else(|| FridaError::VersionUnknown(version))
+        .ok_or(FridaError::VersionUnknown(version))
 }
 
 /// Parse `getprop ro.product.cpu.abi` output. Only the four ABIs the pinned
@@ -211,7 +241,71 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// its own trailing newline — HTTP chunks concatenate into one body, so the
 /// newline is what keeps the stream newline-delimited.
 async fn emit(log: &mpsc::Sender<String>, value: serde_json::Value) {
-    let _ = log.send(format!("{}\n", value.to_string())).await;
+    let _ = log.send(format!("{}\n", value)).await;
+}
+
+static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A private, uniquely named host workspace for one provision run. Created
+/// with `create_dir` (atomic: fails if the name exists, so a pre-planted path
+/// or symlink is refused, never followed) and mode 0700 on unix. Removed with
+/// everything in it on drop — on success, on every error path, and on panic.
+pub struct WorkDir(PathBuf);
+
+impl WorkDir {
+    pub fn create() -> Result<WorkDir, FridaError> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let n = WORK_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "apf-bridge-frida-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).map_err(|e| FridaError::Workspace(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| FridaError::Workspace(e.to_string()))?;
+        }
+        Ok(WorkDir(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+static IN_FLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// One provision per serial at a time. Released on drop.
+struct SerialGuard(String);
+
+impl SerialGuard {
+    fn acquire(serial: &str) -> Result<SerialGuard, FridaError> {
+        let mut g = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.get_or_insert_with(HashSet::new).insert(serial.to_string()) {
+            return Err(FridaError::Busy(serial.to_string()));
+        }
+        Ok(SerialGuard(serial.to_string()))
+    }
+}
+
+impl Drop for SerialGuard {
+    fn drop(&mut self) {
+        let mut g = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(set) = g.as_mut() {
+            set.remove(&self.0);
+        }
+    }
 }
 
 /// The device-side install path for a pinned frida-server binary.
@@ -261,7 +355,10 @@ fn download_and_verify_blocking(
     }
 
     let mut reader = response.into_reader();
-    let file = std::fs::File::create(dest)
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
         .map_err(|e| FridaError::Download(e.to_string()))?;
     let mut file = std::io::BufWriter::new(file);
     let mut hasher = Sha256::new();
@@ -296,7 +393,11 @@ fn download_and_verify_blocking(
 fn extract_blocking(xz_path: &Path, dest: &Path) -> Result<u64, FridaError> {
     let input = std::fs::File::open(xz_path).map_err(|e| FridaError::Extract(e.to_string()))?;
     let mut input = std::io::BufReader::new(input);
-    let out = std::fs::File::create(dest).map_err(|e| FridaError::Extract(e.to_string()))?;
+    let out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| FridaError::Extract(e.to_string()))?;
     let mut out = std::io::BufWriter::new(out);
     lzma_rs::xz_decompress(&mut input, &mut out)
         .map_err(|e| FridaError::Extract(e.to_string()))?;
@@ -311,16 +412,21 @@ fn extract_blocking(xz_path: &Path, dest: &Path) -> Result<u64, FridaError> {
 /// `adb -s <serial> shell logcat -d -t 20` — the device log tail attached to
 /// an RPC timeout so the failure is diagnosable, not just announced.
 async fn device_log_tail(adb_bin: &Path, serial: &str) -> String {
-    adb::run(
+    match adb::run(
         adb_bin,
         &["-s", serial, "shell", "logcat", "-d", "-t", "20"],
     )
     .await
-    .unwrap_or_default()
+    {
+        Ok(tail) => tail,
+        // A failed logcat must not read as an empty log.
+        Err(e) => format!("(device log tail unavailable: {e:?})"),
+    }
 }
 
 /// Full provision pipeline: ABI detect → pinned manifest lookup → download
 /// + SHA-256 verify → extract → adb push → chmod 755 → detached launch →
+///
 /// RPC handshake check. Emits one NDJSON log line per step (and the error
 /// line on any failure) into `log`; returns the provisioned facts so the
 /// caller can make them sticky.
@@ -333,11 +439,22 @@ pub async fn provision(
     frida_ps_bin: Option<&Path>,
     log: &mpsc::Sender<String>,
 ) -> Result<Provisioned, FridaError> {
+    adb::validate_arg("serial", serial).map_err(FridaError::Adb)?;
+    let _serial_guard = SerialGuard::acquire(serial)?;
     emit(
         log,
         serde_json::json!({"step": "start", "serial": serial, "version": version_req}),
     )
     .await;
+
+    // 0. Pre-flight: the RPC check cannot run without frida-ps. Say so BEFORE
+    // downloading ~50MB and changing the device.
+    let Some(ps_bin) = frida_ps_bin else {
+        return Err(FridaError::RpcUnavailable(
+            "frida-ps not on PATH — install frida-tools (pip install frida-tools), then re-run provision"
+                .to_string(),
+        ));
+    };
 
     // 1. ABI — from the device, never assumed.
     let abi_out = adb::run(
@@ -360,14 +477,10 @@ pub async fn provision(
     )
     .await;
 
-    // 3. Download + verify (temp files under the OS temp dir).
-    let stamp = format!(
-        "apf-bridge-frida-{}-{}-{}",
-        std::process::id(),
-        version,
-        arch
-    );
-    let xz_path = std::env::temp_dir().join(format!("{stamp}.xz"));
+    // 3. Download + verify, inside a private per-run workspace that is
+    // removed on every exit path.
+    let work = WorkDir::create()?;
+    let xz_path = work.path().join("frida-server.xz");
     let bytes = download_and_verify(&entry.url, &entry.sha256, xz_path.clone()).await?;
     emit(
         log,
@@ -376,7 +489,7 @@ pub async fn provision(
     .await;
 
     // 4. Extract.
-    let bin_path = std::env::temp_dir().join(format!("{stamp}.bin"));
+    let bin_path = work.path().join("frida-server.bin");
     let extracted = {
         let xz = xz_path.clone();
         let bin = bin_path.clone();
@@ -390,19 +503,22 @@ pub async fn provision(
     )
     .await;
 
-    // 5. Push to /data/local/tmp.
+    // 5. Push to /data/local/tmp. Refuse if a frida-server is already running.
+    if let Some(pid) = probe_running(adb_bin, serial).await.map_err(FridaError::Adb)? {
+        return Err(FridaError::AlreadyRunning(pid));
+    }
     let target = device_path(&version);
-    adb::run(
+    adb::run_timeout(
         adb_bin,
         &["-s", serial, "push", bin_path.to_string_lossy().as_ref(), &target],
+        PUSH_TIMEOUT,
     )
     .await
     .map_err(FridaError::Adb)?;
     emit(log, serde_json::json!({"step": "push", "path": &target})).await;
 
-    // Host-side temp files are done once pushed.
-    let _ = std::fs::remove_file(&xz_path);
-    let _ = std::fs::remove_file(&bin_path);
+    // Host-side temp files are done once pushed (the workspace also goes on drop).
+    drop(work);
 
     // 6. chmod 755.
     adb::run(adb_bin, &["-s", serial, "shell", "chmod", "755", &target])
@@ -415,60 +531,68 @@ pub async fn provision(
     // arbitrary string.
     adb::run(
         adb_bin,
-        &["-s", serial, "shell", "nohup", &target, ">/dev/null", "2>&1", "&"],
+        &["-s", serial, "shell", "nohup", &target, ">/dev/null", "2>&1", "</dev/null", "&"],
     )
     .await
     .map_err(FridaError::Adb)?;
     emit(log, serde_json::json!({"step": "launch", "path": &target})).await;
 
-    // 8. RPC handshake check. Missing frida-ps is an honest error, not a
-    // silent skip — the server may be running (see /frida/status) but the
-    // operator must know the check did not happen.
-    let Some(ps_bin) = frida_ps_bin else {
-        return Err(FridaError::RpcUnavailable(
-            "frida-ps not on PATH — install frida-tools (pip install frida-tools), then re-run provision"
-                .to_string(),
-        ));
-    };
-    let processes = match tokio::time::timeout(
-        RPC_TIMEOUT,
-        // kill_on_drop: when the 5s timeout cancels the wait, the hung
-        // frida-ps is killed with the future — no orphan host process.
-        Command::new(ps_bin)
-            .args(["-D", serial])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
-        Err(_) => {
-            // Kill the hung frida-ps, then attach the device log tail.
-            let log_tail = device_log_tail(adb_bin, serial).await;
-            return Err(FridaError::RpcTimeout { log_tail });
+    // 8. RPC handshake check. frida-server needs a moment to start listening,
+    // so poll frida-ps until it answers or the RPC_TIMEOUT deadline passes.
+    let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
+    let mut last_failure: Option<String> = None;
+    let processes = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(match last_failure {
+                Some(detail) => FridaError::RpcFailed(detail),
+                None => FridaError::RpcTimeout {
+                    log_tail: device_log_tail(adb_bin, serial).await,
+                },
+            });
         }
-        Ok(Err(e)) => return Err(FridaError::RpcUnavailable(e.to_string())),
-        Ok(Ok(output)) => {
-            if !output.status.success() {
-                return Err(FridaError::RpcFailed(
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                ));
+        match tokio::time::timeout(
+            remaining,
+            // kill_on_drop: when the deadline cancels the wait, the hung
+            // frida-ps is killed with the future — no orphan host process.
+            Command::new(ps_bin)
+                .args(["-D", serial])
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            Err(_) => {
+                return Err(match last_failure {
+                    Some(detail) => FridaError::RpcFailed(detail),
+                    None => FridaError::RpcTimeout {
+                        log_tail: device_log_tail(adb_bin, serial).await,
+                    },
+                });
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let count = stdout
-                .lines()
-                .filter(|l| {
-                    l.split_whitespace()
-                        .next()
-                        .and_then(|t| t.parse::<u32>().ok())
-                        .is_some()
-                })
-                .count();
-            if count == 0 {
-                return Err(FridaError::RpcFailed(format!(
-                    "frida-ps returned no processes: {stdout}"
-                )));
+            Ok(Err(e)) => return Err(FridaError::RpcUnavailable(e.to_string())),
+            Ok(Ok(output)) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let count = stdout
+                    .lines()
+                    .filter(|l| {
+                        l.split_whitespace()
+                            .next()
+                            .and_then(|t| t.parse::<u32>().ok())
+                            .is_some()
+                    })
+                    .count();
+                if output.status.success() && count > 0 {
+                    break count;
+                }
+                last_failure = Some(if output.status.success() {
+                    format!("frida-ps returned no processes: {stdout}")
+                } else {
+                    String::from_utf8_lossy(&output.stderr).into_owned()
+                });
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
-            count
         }
     };
     emit(
@@ -505,6 +629,36 @@ pub fn parse_ps_output(ps_out: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workdir_is_private_unique_and_removed() {
+        let a = WorkDir::create().unwrap();
+        let b = WorkDir::create().unwrap();
+        assert_ne!(a.path(), b.path(), "every run gets its own workspace");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(a.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "workspace must be private");
+        }
+        let p = a.path().to_path_buf();
+        std::fs::write(p.join("x"), b"y").unwrap();
+        drop(a);
+        assert!(!p.exists(), "workspace and contents removed on drop");
+        drop(b);
+    }
+
+    #[test]
+    fn serial_guard_refuses_concurrent_provision_of_same_serial() {
+        let g = SerialGuard::acquire("S-GUARD-TEST").unwrap();
+        assert!(matches!(
+            SerialGuard::acquire("S-GUARD-TEST"),
+            Err(FridaError::Busy(_))
+        ));
+        assert!(SerialGuard::acquire("S-OTHER").is_ok());
+        drop(g);
+        assert!(SerialGuard::acquire("S-GUARD-TEST").is_ok());
+    }
 
     #[test]
     fn sha256_known_vector() {

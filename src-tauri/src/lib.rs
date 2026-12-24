@@ -13,11 +13,10 @@ pub fn run() {
     let listener: TcpListener = match http::try_bind() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!(
+            fatal(&format!(
                 "apf-bridge: port_in_use: cannot bind 127.0.0.1:{}: {e} (no auto-rebind; free the port and restart)",
                 http::PORT
-            );
-            std::process::exit(1);
+            ));
         }
     };
 
@@ -26,13 +25,37 @@ pub fn run() {
     tauri::Builder::default()
         .setup(move |app| {
             let state = Arc::new(http::AppState::new(token.clone()));
-            tauri::async_runtime::spawn(http::serve(listener, state.clone()));
+            let serve_state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                // A server that stops serving while the UI still shows a token
+                // is a silent failure: surface it LOUD and exit non-zero.
+                let r = http::serve(listener, serve_state).await;
+                let why = match r {
+                    Ok(()) => "serve loop ended unexpectedly".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                fatal(&format!("apf-bridge: server_stopped: {why}"));
+            });
             app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![get_token])
         .run(tauri::generate_context!())
         .expect("error while running apf-bridge");
+}
+
+/// Honest-fail LOUD. Release builds on Windows use `windows_subsystem =
+/// "windows"`, so stderr is invisible there: also write the message to a log
+/// file in the temp dir and name it on stderr. Then exit non-zero.
+fn fatal(msg: &str) -> ! {
+    eprintln!("{msg}");
+    let path = std::env::temp_dir().join("apf-bridge-error.log");
+    match std::fs::write(&path, format!("{msg}
+")) {
+        Ok(()) => eprintln!("apf-bridge: details written to {}", path.display()),
+        Err(e) => eprintln!("apf-bridge: could not write {}: {e}", path.display()),
+    }
+    std::process::exit(1);
 }
 
 /// Tauri command: the window UI reads the per-start token here so the

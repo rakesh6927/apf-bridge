@@ -63,6 +63,24 @@ pub enum AdbError {
     Spawn(std::io::Error),
     /// adb exited nonzero — stderr is carried verbatim.
     Command { stderr: String },
+    /// adb did not finish within [`ADB_TIMEOUT`]; the child is killed.
+    Timeout,
+    /// A caller-supplied value was rejected before any spawn (it could be
+    /// parsed by adb as an option or carries control characters).
+    InvalidArg(String),
+}
+
+/// Upper bound for any single adb invocation. A wedged wireless device must
+/// not hang a request (or the per-device getprop loop) forever.
+const ADB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reject values adb could mistake for an option or that carry whitespace /
+/// control characters. Honest `InvalidArg`, never silently stripped.
+pub fn validate_arg(name: &str, v: &str) -> Result<(), AdbError> {
+    if v.is_empty() || v.starts_with('-') || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AdbError::InvalidArg(format!("{name} is empty, starts with '-', or contains whitespace/control characters")));
+    }
+    Ok(())
 }
 
 /// Sticky set of wireless serials this Bridge connected to. Stored in Tauri
@@ -110,6 +128,27 @@ pub fn resolve_adb(path_env: Option<&OsStr>) -> Option<PathBuf> {
     resolve_in_path(path_env, names)
 }
 
+/// The process PATH plus well-known adb install dirs. A GUI app launched from
+/// Finder/Explorer gets a minimal PATH that misses Homebrew / SDK installs.
+pub fn search_path() -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(h) = std::env::var_os(var) {
+            dirs.push(PathBuf::from(h).join("platform-tools"));
+        }
+    }
+    if cfg!(target_os = "macos") {
+        dirs.push("/opt/homebrew/bin".into());
+        dirs.push("/usr/local/bin".into());
+        if let Some(h) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(h).join("Library/Android/sdk/platform-tools"));
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// Platform-specific hint returned with `adb_not_found` so the operator can
 /// act on it instead of staring at a dead route.
 pub fn install_hint() -> &'static str {
@@ -126,11 +165,25 @@ pub fn install_hint() -> &'static str {
 /// verbatim in [`AdbError::Command`]. argv array only — never a shell string.
 /// Public so the frida provisioning pipeline reuses the same honest adb lane.
 pub async fn run(bin: &Path, args: &[&str]) -> Result<String, AdbError> {
-    let output = Command::new(bin)
+    run_timeout(bin, args, ADB_TIMEOUT).await
+}
+
+/// Like [`run`] with an explicit bound (e.g. a ~100MB `adb push` over wifi).
+pub async fn run_timeout(
+    bin: &Path,
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Result<String, AdbError> {
+    let child = Command::new(bin)
         .args(args)
-        .output()
-        .await
-        .map_err(AdbError::Spawn)?;
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = match tokio::time::timeout(limit, child).await {
+        Ok(r) => r.map_err(AdbError::Spawn)?,
+        // Dropping the future kills the child (kill_on_drop).
+        Err(_) => return Err(AdbError::Timeout),
+    };
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -173,7 +226,14 @@ pub fn parse_devices_output(out: &str) -> Vec<Device> {
             let model = cols
                 .find_map(|field| field.strip_prefix("model:").map(str::to_string))
                 .unwrap_or_default();
-            let transport = if serial.contains(':') {
+            // `no permissions (reason)` is a two-word state; keep it whole.
+            let state = if state == "no" && cols_next_is_permissions(line) {
+                "no_permissions"
+            } else {
+                state
+            };
+            // ip:port serials and mDNS wireless-debugging serials are tcp.
+            let transport = if serial.contains(':') || serial.contains("._adb-tls-") {
                 Transport::Tcp
             } else {
                 Transport::Usb
@@ -186,6 +246,10 @@ pub fn parse_devices_output(out: &str) -> Vec<Device> {
             })
         })
         .collect()
+}
+
+fn cols_next_is_permissions(line: &str) -> bool {
+    line.split_whitespace().nth(2) == Some("permissions")
 }
 
 /// `adb devices -l` + `adb -s <serial> shell getprop ro.product.model` per
@@ -217,19 +281,30 @@ pub async fn list_devices(bin: &Path) -> Result<Vec<Device>, AdbError> {
 /// `adb pair <host> <code>`. Exit 0 → ok. Nonzero exit → `ok:false` with the
 /// adb stderr verbatim in `error`. Never reinterpreted into a friendlier lie.
 pub async fn pair(bin: &Path, host: &str, code: &str) -> Result<PairResult, AdbError> {
+    validate_arg("host", host)?;
+    validate_arg("code", code)?;
     match run(bin, &["pair", host, code]).await {
         Ok(stdout) => {
-            // Success line: `Successfully paired to <host:port> [guid]`.
-            let host_port = stdout
+            // Success line: `Successfully paired to <host:port> [guid]`. Exit 0
+            // WITHOUT it is not a success — never fabricate one.
+            match stdout
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("Successfully paired to "))
-                .map(|rest| rest.split_whitespace().next().unwrap_or(host).to_string())
-                .unwrap_or_else(|| host.to_string());
-            Ok(PairResult {
-                ok: true,
-                host_port,
-                error: None,
-            })
+            {
+                Some(rest) => Ok(PairResult {
+                    ok: true,
+                    host_port: rest.split_whitespace().next().unwrap_or(host).to_string(),
+                    error: None,
+                }),
+                None => Ok(PairResult {
+                    ok: false,
+                    host_port: host.to_string(),
+                    error: Some(format!(
+                        "adb pair exited 0 but did not report success; adb said: {}",
+                        stdout.trim()
+                    )),
+                }),
+            }
         }
         Err(AdbError::Command { stderr }) => Ok(PairResult {
             ok: false,
@@ -249,37 +324,60 @@ pub async fn connect(
     host: &str,
     paired: &PairedDevices,
 ) -> Result<ConnectResult, AdbError> {
+    validate_arg("host", host)?;
     let host_port = ensure_port(host);
-    let connect_error = match run(bin, &["connect", &host_port]).await {
-        Ok(_) => None,
+    // `adb connect` exits 0 on failure and prints the failure on STDOUT
+    // ("failed to connect to ..."), so keep both streams for the report.
+    let connect_note = match run(bin, &["connect", &host_port]).await {
+        Ok(stdout) => Some(stdout.trim().to_string()).filter(|s| !s.is_empty()),
         Err(AdbError::Command { stderr }) => Some(stderr),
         Err(other) => return Err(other),
     };
 
-    // Verification pass. If THIS call fails hard, surface it.
-    let devices_out = run(bin, &["devices"]).await?;
-    let verified = parse_devices_output(&devices_out)
-        .into_iter()
-        .any(|d| d.serial == host_port && d.state == "device");
-
-    if verified {
-        paired.insert(&host_port);
-        Ok(ConnectResult {
-            ok: true,
-            serial: Some(host_port),
-            error: connect_error,
-        })
-    } else {
-        Ok(ConnectResult {
-            ok: false,
-            serial: None,
-            error: connect_error,
-        })
+    // Verification: the serial must reach state `device`. A device that is
+    // present but still `offline`/`connecting` right after connect gets a few
+    // short retries; an absent serial fails immediately.
+    let mut last_state: Option<String> = None;
+    for attempt in 0..6 {
+        let devices_out = run(bin, &["devices"]).await?;
+        let found = parse_devices_output(&devices_out)
+            .into_iter()
+            .find(|d| d.serial == host_port);
+        match found {
+            Some(d) if d.state == "device" => {
+                paired.insert(&host_port);
+                return Ok(ConnectResult {
+                    ok: true,
+                    serial: Some(host_port),
+                    error: None,
+                });
+            }
+            Some(d) => last_state = Some(d.state),
+            None => {
+                last_state = None;
+                break;
+            }
+        }
+        if attempt < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
     }
+
+    let why = match (&connect_note, &last_state) {
+        (Some(note), _) => note.clone(),
+        (None, Some(st)) => format!("{host_port} did not reach state `device` (last state: {st})"),
+        (None, None) => format!("{host_port} not present in `adb devices` after connect"),
+    };
+    Ok(ConnectResult {
+        ok: false,
+        serial: None,
+        error: Some(why),
+    })
 }
 
 /// `adb disconnect <serial>` and drop the sticky entry on success.
 pub async fn disconnect(bin: &Path, serial: &str, paired: &PairedDevices) -> Result<(), AdbError> {
+    validate_arg("serial", serial)?;
     run(bin, &["disconnect", serial]).await?;
     paired.remove(serial);
     Ok(())
@@ -360,6 +458,22 @@ mod tests {
         assert!(resolve_adb(None).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_classifies_mdns_as_tcp_and_keeps_no_permissions() {
+        let out = "adb-ABC123-xyz._adb-tls-connect._tcp device model:Pixel_8\nXYZ no permissions (user in plugdev group)\n";
+        let d = parse_devices_output(out);
+        assert_eq!(d[0].transport, Transport::Tcp);
+        assert_eq!(d[1].state, "no_permissions");
+    }
+
+    #[test]
+    fn validate_arg_rejects_option_like_and_blank_values() {
+        assert!(validate_arg("host", "192.168.1.5:5555").is_ok());
+        for bad in ["", "-a", "--help", "a b", "a\nb"] {
+            assert!(validate_arg("host", bad).is_err(), "{bad:?} must be rejected");
+        }
     }
 
     #[test]

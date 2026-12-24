@@ -26,7 +26,13 @@ static SHIM_SEQ: AtomicU64 = AtomicU64::new(0);
 /// instance; removed on drop.
 struct Shim {
     dir: PathBuf,
+    // All tests share one device serial, and the server (rightly) refuses two
+    // concurrent provisions of the same serial — so each test holds this for
+    // its whole life.
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
+
+static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Shim {
     /// `adb` shim kinds: `frida_ok` (happy pipeline + status + logcat tail),
@@ -34,6 +40,7 @@ impl Shim {
     /// `frida_ps` shim kinds: `ps_ok`, `ps_slow` (hangs past the 5s RPC
     /// timeout, forcing `frida_rpc_timeout`).
     fn new(adb_kind: Option<&str>, ps_kind: Option<&str>) -> Shim {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let n = SHIM_SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "apf-bridge-frida-shim-{}-{n}",
@@ -49,11 +56,30 @@ impl Shim {
             let body = frida_ps_shim_script(kind);
             write_shim(&dir, "frida-ps", &body);
         }
-        Shim { dir }
+        Shim { dir, _serial }
     }
 
     fn path_env(&self) -> std::ffi::OsString {
         std::env::join_paths(std::iter::once(&self.dir)).unwrap()
+    }
+}
+
+/// A shim written while another test thread forks can fail to exec with
+/// ETXTBSY (the child briefly inherits our write handle). Exec it until that
+/// window has closed.
+#[cfg(unix)]
+fn wait_until_executable(path: &std::path::Path) {
+    for _ in 0..200 {
+        match std::process::Command::new(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            // 26 = ETXTBSY (the named ErrorKind is newer than our MSRV).
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => return,
+        }
     }
 }
 
@@ -73,6 +99,7 @@ fn write_shim(dir: &std::path::Path, name: &str, body: &str) {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                wait_until_executable(&path);
         }
     }
 }
@@ -84,9 +111,15 @@ fn adb_shim_script(kind: &str) -> String {
                  if \"%3\"==\"push\" ( echo 1 file pushed\r\n exit /b 0 )\r\n\
                  if \"%4\"==\"getprop\" if \"%5\"==\"ro.product.cpu.abi\" ( echo arm64-v8a\r\n exit /b 0 )\r\n\
                  if \"%4\"==\"chmod\" ( exit /b 0 )\r\n\
-                 if \"%4\"==\"nohup\" ( exit /b 0 )\r\n\
-                 if \"%4\"==\"ps\" ( echo root 1234 1 0 0 0 0 0 S frida-server-9.9.9-test\r\n exit /b 0 )\r\n\
+                 if \"%4\"==\"nohup\" ( type nul > \"%~dp0launched\"\r\n exit /b 0 )\r\n\
+                 if \"%4\"==\"ps\" ( if exist \"%~dp0launched\" echo root 1234 1 0 0 0 0 0 S frida-server-9.9.9-test\r\n exit /b 0 )\r\n\
                  if \"%4\"==\"logcat\" ( echo log tail line A\r\n echo log tail line B\r\n exit /b 0 )\r\n\
+                 echo unexpected adb args 1>&2\r\n\
+                 exit /b 9\r\n"
+                .to_string(),
+            "frida_running" => "@echo off\r\n\
+                 if \"%4\"==\"ps\" ( echo root 1234 1 0 0 0 0 0 S frida-server-old\r\n exit /b 0 )\r\n\
+                 if \"%4\"==\"getprop\" if \"%5\"==\"ro.product.cpu.abi\" ( echo arm64-v8a\r\n exit /b 0 )\r\n\
                  echo unexpected adb args 1>&2\r\n\
                  exit /b 9\r\n"
                 .to_string(),
@@ -103,9 +136,15 @@ fn adb_shim_script(kind: &str) -> String {
                  if [ \"$3\" = \"push\" ]; then echo \"1 file pushed\"; exit 0; fi\n\
                  if [ \"$4\" = \"getprop\" ] && [ \"$5\" = \"ro.product.cpu.abi\" ]; then echo \"arm64-v8a\"; exit 0; fi\n\
                  if [ \"$4\" = \"chmod\" ]; then exit 0; fi\n\
-                 if [ \"$4\" = \"nohup\" ]; then exit 0; fi\n\
-                 if [ \"$4\" = \"ps\" ]; then printf 'root 1234 1 0 0 0 0 0 S frida-server-9.9.9-test\\n'; exit 0; fi\n\
+                 if [ \"$4\" = \"nohup\" ]; then : > \"$(dirname \"$0\")/launched\"; exit 0; fi\n\
+                 if [ \"$4\" = \"ps\" ]; then if [ -f \"$(dirname \"$0\")/launched\" ]; then printf 'root 1234 1 0 0 0 0 0 S frida-server-9.9.9-test\\n'; fi; exit 0; fi\n\
                  if [ \"$4\" = \"logcat\" ]; then printf 'log tail line A\\nlog tail line B\\n'; exit 0; fi\n\
+                 echo \"unexpected adb args\" >&2\n\
+                 exit 9\n"
+                .to_string(),
+            "frida_running" => "#!/bin/sh\n\
+                 if [ \"$4\" = \"ps\" ]; then printf 'root 1234 1 0 0 0 0 0 S frida-server-old\\n'; exit 0; fi\n\
+                 if [ \"$4\" = \"getprop\" ] && [ \"$5\" = \"ro.product.cpu.abi\" ]; then echo \"arm64-v8a\"; exit 0; fi\n\
                  echo \"unexpected adb args\" >&2\n\
                  exit 9\n"
                 .to_string(),
@@ -126,6 +165,12 @@ fn frida_ps_shim_script(kind: &str) -> String {
                  echo PID Name\r\n\
                  echo 1234 system_server\r\n"
                 .to_string(),
+            "ps_late" => "@echo off\r\n\
+                 if exist \"%~dp0seen\" ( echo PID Name\r\n echo 1234 system_server\r\n exit /b 0 )\r\n\
+                 type nul > \"%~dp0seen\"\r\n\
+                 echo unable to connect to remote frida-server 1>&2\r\n\
+                 exit /b 1\r\n"
+                .to_string(),
             "ps_slow" => "@echo off\r\n\
                  ping -n 9 127.0.0.1 >nul\r\n\
                  echo PID Name\r\n\
@@ -138,6 +183,13 @@ fn frida_ps_shim_script(kind: &str) -> String {
             "ps_ok" => "#!/bin/sh\n\
                  echo \" PID  Name\"\n\
                  echo \"1234  system_server\"\n"
+                .to_string(),
+            "ps_late" => "#!/bin/sh\n\
+                 d=\"$(dirname \"$0\")\"\n\
+                 if [ -f \"$d/seen\" ]; then echo \" PID  Name\"; echo \"1234  system_server\"; exit 0; fi\n\
+                 : > \"$d/seen\"\n\
+                 echo \"unable to connect to remote frida-server\" >&2\n\
+                 exit 1\n"
                 .to_string(),
             "ps_slow" => "#!/bin/sh\n\
                  sleep 7\n\
@@ -338,15 +390,8 @@ async fn provision_checksum_mismatch_aborts_and_deletes_partial() {
         state.frida_version(SERIAL).is_none(),
         "a failed provision must not record a sticky version"
     );
-    // The partial file must be gone.
-    let partial = std::env::temp_dir().join(format!(
-        "apf-bridge-frida-{}-{VERSION}-arm64.xz",
-        std::process::id()
-    ));
-    assert!(
-        !partial.exists(),
-        "the partial download must be deleted on checksum mismatch"
-    );
+    // The private per-run workspace (and the partial download in it) is removed
+    // by the WorkDir guard; see frida::tests::workdir_is_private_unique_and_removed.
 }
 
 #[tokio::test]
@@ -446,8 +491,8 @@ async fn provision_without_frida_ps_fails_honestly() {
         "the honest error must carry the install hint"
     );
     assert!(
-        lines.iter().any(|l| l["step"] == "launch"),
-        "launch still happened; the missing check is surfaced, not hidden"
+        !lines.iter().any(|l| l["step"] == "download" || l["step"] == "launch"),
+        "pre-flight: nothing is downloaded or launched when the RPC check cannot run"
     );
 }
 
@@ -482,7 +527,7 @@ async fn frida_routes_require_auth_like_every_route() {
 async fn frida_status_accepts_serial_in_json_body_too() {
     // The issue sketch sends GET /frida/status with a JSON body; the
     // query-param form is primary but the body form must work identically.
-    let shim = Shim::new(Some("frida_ok"), Some("ps_ok"));
+    let shim = Shim::new(Some("frida_running"), Some("ps_ok"));
     let state = Arc::new(
         AppState::new(TOKEN.into())
             .with_adb_path_env(shim.path_env())
@@ -505,4 +550,69 @@ async fn frida_status_accepts_serial_in_json_body_too() {
     let v: serde_json::Value = serde_json::from_slice(&body_bytes(res.into_body()).await).unwrap();
     assert_eq!(v["running"], true);
     assert_eq!(v["pid"], "1234");
+}
+
+#[tokio::test]
+async fn status_decodes_percent_encoded_wireless_serial() {
+    // Standard clients (URLSearchParams, requests) send ':' as %3A.
+    let shim = Shim::new(Some("frida_running"), Some("ps_ok"));
+    let state = Arc::new(AppState::new(TOKEN.into()).with_adb_path_env(shim.path_env()));
+    let res = http::build_router(state)
+        .oneshot(authed_get("/frida/status?serial=192.168.1.5%3A5555"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body_bytes(res.into_body()).await).unwrap();
+    assert_eq!(v["running"], true);
+}
+
+#[tokio::test]
+async fn provision_refuses_when_a_frida_server_is_already_running() {
+    let shim = Shim::new(Some("frida_running"), Some("ps_ok"));
+    let (url, sha, _payload) = make_payload_and_url();
+    let state = Arc::new(state_with(&shim, test_manifest(&url, &sha)));
+    let (_s, body) = run(
+        state.clone(),
+        authed_post(
+            "/frida/provision",
+            &format!(r#"{{"serial":"{SERIAL}","version":"{VERSION}"}}"#),
+        ),
+    )
+    .await;
+    let lines = body_ndjson(body).await;
+    assert_eq!(error_code(&lines), "frida_server_already_running");
+    assert!(!lines.iter().any(|l| l["step"] == "push"), "must not push over a running server");
+    assert!(state.frida_version(SERIAL).is_none(), "no false sticky version");
+}
+
+#[tokio::test]
+async fn rpc_check_polls_until_the_server_is_listening() {
+    // First frida-ps attempt fails (server still starting); the poll retries.
+    let shim = Shim::new(Some("frida_ok"), Some("ps_late"));
+    let (url, sha, _payload) = make_payload_and_url();
+    let state = Arc::new(state_with(&shim, test_manifest(&url, &sha)));
+    let (_s, body) = run(
+        state,
+        authed_post(
+            "/frida/provision",
+            &format!(r#"{{"serial":"{SERIAL}","version":"{VERSION}"}}"#),
+        ),
+    )
+    .await;
+    let lines = body_ndjson(body).await;
+    assert_eq!(lines.last().unwrap()["ok"], true, "late-starting server must still verify: {lines:?}");
+}
+
+#[tokio::test]
+async fn hostile_serial_is_rejected_before_any_spawn() {
+    let shim = Shim::new(Some("frida_ok"), Some("ps_ok"));
+    let (url, sha, _payload) = make_payload_and_url();
+    let state = Arc::new(state_with(&shim, test_manifest(&url, &sha)));
+    let (_s, body) = run(
+        state,
+        authed_post("/frida/provision", r#"{"serial":"-s evil","version":"9.9.9-test"}"#),
+    )
+    .await;
+    let lines = body_ndjson(body).await;
+    assert_eq!(error_code(&lines), "invalid_argument");
 }

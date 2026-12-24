@@ -64,6 +64,24 @@ impl Shim {
     }
 }
 
+/// A shim written while another test thread forks can fail to exec with
+/// ETXTBSY (the child briefly inherits our write handle). Exec it until that
+/// window has closed.
+#[cfg(unix)]
+fn wait_until_executable(path: &std::path::Path) {
+    for _ in 0..200 {
+        match std::process::Command::new(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => return,
+        }
+    }
+}
+
 impl Drop for Shim {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -80,6 +98,7 @@ fn write_shim(dir: &std::path::Path, name: &str, body: &str) {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                wait_until_executable(&path);
         }
     }
 }

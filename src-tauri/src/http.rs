@@ -183,6 +183,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     let protected = Router::new()
         .route("/v1/info", get(info))
+        .route("/api/capabilities", get(capabilities))
         .route("/device/list", get(device_list))
         .route("/device/pair", post(device_pair))
         .route("/device/connect", post(device_connect))
@@ -252,6 +253,13 @@ async fn require_auth(
             .into_response();
     }
     next.run(req).await
+}
+
+async fn capabilities() -> Json<serde_json::Value> {
+    Json(json!({
+        "capabilities": crate::consent::destructive::all(),
+        "destructive": crate::consent::destructive::DESTRUCTIVE_CAPABILITIES,
+    }))
 }
 
 async fn info(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {

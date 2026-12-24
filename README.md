@@ -31,6 +31,19 @@ the token from the window as `APF_BRIDGE_TOKEN`. The messages are specified in
 [`docs/protocol-v1.md`](docs/protocol-v1.md). The HTTP API on `17654` below is
 separate.
 
+## Consent
+
+Device operations need your approval in the Bridge window: Deny, Allow once,
+Allow this scan, or Allow always. Destructive capabilities (the list is in
+[`destructive.rs`](src-tauri/src/consent/destructive.rs)) cannot be saved as
+"always" and autonomy never covers them. No answer within 60 s means no.
+
+| Setting | Effect |
+|---|---|
+| `BRIDGE_AUTONOMY` | `off` (default), `*`, or `capabilities: a, b` |
+| `BRIDGE_CONSENT_TIMEOUT_MS` | Prompt timeout |
+| `BRIDGE_DATA_DIR` | Where `consent.db` and `autonomy.json` live |
+
 ## HTTP API (v1)
 
 | Route | Auth | Body / response |

@@ -25,6 +25,7 @@ tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "process", "sync", "time"] }
 tokio-stream = "0.1"
 ureq = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = "0.26"
 

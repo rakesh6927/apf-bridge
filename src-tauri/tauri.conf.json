@@ -13,8 +13,8 @@
       {
         "title": "APF Bridge",
         "label": "main",
-        "width": 460,
-        "height": 300
+        "width": 640,
+        "height": 640
       }
     ],
     "security": {

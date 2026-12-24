@@ -1,0 +1,1 @@
+{"id":"req-1","type":"device.list.result","payload":{"devices":[{"udid":"emulator-5554","platform":"android","name":"Pixel 7","model":"Pixel 7","os_version":"14.0","trust_state":"trusted","connection":"usb","capabilities":["adb","frida"]}],"sources":{"adb":{"available":true,"reason":null},"libimobile":{"available":false,"reason":"tool_missing"}}}}

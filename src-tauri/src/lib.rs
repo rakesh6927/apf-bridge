@@ -1,6 +1,7 @@
 pub mod adb;
 pub mod frida;
 pub mod http;
+pub mod proto;
 
 use std::net::TcpListener;
 use std::sync::Arc;

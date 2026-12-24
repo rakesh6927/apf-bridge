@@ -1,0 +1,1 @@
+{"id":"req-5","type":"frida.attach.result","payload":{"session_id":"sess-1","pid":1234,"process_name":"com.example.app"}}

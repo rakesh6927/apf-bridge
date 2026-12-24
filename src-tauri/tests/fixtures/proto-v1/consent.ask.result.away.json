@@ -1,0 +1,1 @@
+{"id":"req-8","type":"consent.ask.result","payload":{"decision":"operator_away","scope_granted":null,"reason":"timeout"}}

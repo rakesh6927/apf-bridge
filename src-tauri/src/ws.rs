@@ -2,6 +2,7 @@
 //! bearer-authenticated upgrade, one APF client at a time.
 
 use crate::consent_gate::ConsentGate;
+use crate::frida_runtime::EventSink;
 use crate::handlers;
 use crate::http::{constant_time_eq, AppState};
 use crate::proto::v1::{self, Envelope, ErrorBody, ErrorCode, Message};
@@ -12,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{header, HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -28,6 +30,11 @@ pub struct Server {
     pub gate: Arc<dyn ConsentGate>,
     busy: AtomicBool,
     cooldown: Mutex<HashMap<IpAddr, Instant>>,
+    /// The live client's outbound event channel (`event.*`, id null). `None`
+    /// while no client is connected.
+    events: Mutex<Option<mpsc::UnboundedSender<Message>>>,
+    /// The `device.subscribe` poller for the live client, if subscribed.
+    hotplug: Mutex<Option<AbortHandle>>,
 }
 
 impl Server {
@@ -37,7 +44,31 @@ impl Server {
             gate,
             busy: AtomicBool::new(false),
             cooldown: Mutex::default(),
+            events: Mutex::default(),
+            hotplug: Mutex::default(),
         })
+    }
+
+    /// A clone of the live client's event sender (for the hotplug poller and
+    /// the frida runtime's sink).
+    pub fn event_sender(&self) -> Option<mpsc::UnboundedSender<Message>> {
+        self.events.lock().expect("events lock").clone()
+    }
+
+    /// Replace the device-subscription poller (re-subscribing is idempotent).
+    pub fn replace_hotplug(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut slot = self.hotplug.lock().expect("hotplug lock");
+        if let Some(old) = slot.take() {
+            old.abort();
+        }
+        *slot = Some(handle.abort_handle());
+    }
+
+    /// Stop the device-subscription poller, if one is running.
+    pub fn stop_hotplug(&self) {
+        if let Some(old) = self.hotplug.lock().expect("hotplug lock").take() {
+            old.abort();
+        }
     }
 
     /// `None` when the upgrade request is authorized, else the close reason.
@@ -90,6 +121,11 @@ struct Slot(Arc<Server>);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.gate.connection_closed();
+        // Tear down the connection-scoped event wiring in the same order the
+        // slot is released (new connections can only enter after busy=false).
+        self.0.events.lock().expect("events lock").take();
+        self.0.app.frida_runtime().set_sink(None);
+        self.0.stop_hotplug();
         self.0.busy.store(false, Ordering::SeqCst);
     }
 }
@@ -151,6 +187,19 @@ async fn connection(server: Arc<Server>, stream: TcpStream, peer: IpAddr) {
     }
     let _slot = Slot(server.clone());
 
+    // Connection-scoped event wiring: server-pushed `event.*` frames (id null)
+    // and the frida runtime's sink both feed this channel. Slot's drop clears
+    // both before the slot is released to a later connection.
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Message>();
+    *server.events.lock().expect("events lock") = Some(event_tx.clone());
+    {
+        let sink_tx = event_tx.clone();
+        let frida_sink: EventSink = Arc::new(move |msg: Message| {
+            let _ = sink_tx.send(msg);
+        });
+        server.app.frida_runtime().set_sink(Some(frida_sink));
+    }
+
     let (mut sink, mut source) = socket.split();
     // Requests run concurrently (a pending consent card must not block
     // `device.list`). Dropping the set on disconnect cancels them all.
@@ -187,6 +236,11 @@ async fn connection(server: Arc<Server>, stream: TcpStream, peer: IpAddr) {
                 // so the client sees a failure instead of waiting forever.
                 let Ok(text) = done else { break };
                 if sink.send(Frame::text(text)).await.is_err() {
+                    break;
+                }
+            }
+            Some(event) = event_rx.recv() => {
+                if sink.send(Frame::text(encode(None, event))).await.is_err() {
                     break;
                 }
             }

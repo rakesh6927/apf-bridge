@@ -2,6 +2,7 @@ pub mod adb;
 pub mod consent;
 pub mod consent_gate;
 pub mod frida;
+pub mod frida_runtime;
 pub mod handlers;
 pub mod http;
 pub mod ios;

@@ -81,6 +81,7 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "ureq",
+ "url",
  "winreg 0.55.0",
 ]
 

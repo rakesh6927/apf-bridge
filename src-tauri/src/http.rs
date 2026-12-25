@@ -50,6 +50,8 @@ pub struct AppState {
     frida_manifest: Option<String>,
     /// Test seam: PATH override for resolving `frida-ps` (None → process PATH).
     frida_ps_path_env: Option<std::ffi::OsString>,
+    /// Host-side Frida runtime for protocol v1 `frida.*` requests (#3029).
+    frida_runtime: std::sync::Arc<dyn crate::frida_runtime::FridaRuntime>,
 }
 
 impl AppState {
@@ -62,7 +64,21 @@ impl AppState {
             frida_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
             frida_manifest: None,
             frida_ps_path_env: None,
+            frida_runtime: std::sync::Arc::new(crate::frida_runtime::PythonFrida::new()),
         }
+    }
+
+    /// Test seam: replace the host-side Frida runtime (no Python/device needed).
+    pub fn with_frida_runtime(
+        mut self,
+        runtime: std::sync::Arc<dyn crate::frida_runtime::FridaRuntime>,
+    ) -> Self {
+        self.frida_runtime = runtime;
+        self
+    }
+
+    pub fn frida_runtime(&self) -> &std::sync::Arc<dyn crate::frida_runtime::FridaRuntime> {
+        &self.frida_runtime
     }
 
     /// Test seam: pin the PATH used for adb resolution instead of the

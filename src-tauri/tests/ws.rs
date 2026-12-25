@@ -112,13 +112,17 @@ async fn an_empty_device_list_says_why() {
 }
 
 #[tokio::test]
-async fn unknown_and_unimplemented_types_are_answered() {
+async fn unknown_types_are_answered_and_subscribe_is_implemented() {
     let port = bare(Arc::new(NoConsentUi)).await;
     let mut c = connect(port, Some(TOKEN)).await;
     let unknown = call(&mut c, "future.feature", json!({})).await;
     assert_eq!(unknown["payload"]["code"], "unsupported");
-    let later = call(&mut c, "device.subscribe", json!({})).await;
-    assert_eq!(later["payload"]["code"], "unsupported");
+    // #3029: device.subscribe is now implemented — an empty ack, then
+    // event.device.changed frames arrive on this connection when devices move.
+    let sub = call(&mut c, "device.subscribe", json!({})).await;
+    assert_eq!(sub["type"], "device.subscribe.result");
+    let unsub = call(&mut c, "device.unsubscribe", json!({})).await;
+    assert_eq!(unsub["type"], "device.unsubscribe.result");
 }
 
 #[cfg(unix)]

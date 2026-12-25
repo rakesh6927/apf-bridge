@@ -1,10 +1,12 @@
 use crate::ios::{validate_udid, IosError};
+use crate::http::AppState;
 use crate::proto::v1::{
     ConsentAsk, DeviceEntry, ErrorBody, ErrorCode, IosApp, IosApps, IosAppsResult, IosInfoResult,
     IosTrustResult, IosUdid, Platform, Scope, SourceStatus,
 };
 use crate::ws::Server;
 use serde_json::json;
+use std::sync::Arc;
 
 fn error(e: IosError) -> ErrorBody {
     let message = e.to_string();
@@ -34,8 +36,8 @@ async fn attached(server: &Server, udid: &str) -> Result<(), ErrorBody> {
 }
 
 /// iOS devices for `device.list`, and why there are none if so.
-pub async fn list(server: &Server) -> (Vec<DeviceEntry>, SourceStatus) {
-    let (devices, reason) = match server.app.ios().list_devices().await {
+pub async fn list(app: &Arc<AppState>) -> (Vec<DeviceEntry>, SourceStatus) {
+    let (devices, reason) = match app.ios().list_devices().await {
         Ok(devices) => (devices, None),
         Err(e) => (Vec::new(), Some(e.to_string())),
     };

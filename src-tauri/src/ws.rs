@@ -37,6 +37,10 @@ pub struct Server {
     /// any. Aborted on unsubscribe or disconnect so no poller outlives its
     /// client.
     subscription: Mutex<Option<JoinHandle<()>>>,
+    /// Live Frida sessions (session_id → driver handle) for the current
+    /// connection. Aborted + killed on detach and on disconnect, so no Frida
+    /// session outlives its client.
+    frida_sessions: Mutex<HashMap<String, crate::handlers::frida::SessionHandle>>,
 }
 
 impl Server {
@@ -48,7 +52,46 @@ impl Server {
             cooldown: Mutex::default(),
             events: Mutex::default(),
             subscription: Mutex::default(),
+            frida_sessions: Mutex::default(),
         })
+    }
+
+    /// Register a live Frida session, aborting any prior one under the same id.
+    pub fn frida_insert(&self, id: String, handle: crate::handlers::frida::SessionHandle) {
+        if let Some(old) = self
+            .frida_sessions
+            .lock()
+            .expect("frida lock")
+            .insert(id, handle)
+        {
+            old.abort();
+        }
+    }
+
+    /// A command sender for a live session, or `None` if there is no such id.
+    pub fn frida_cmd_tx(
+        &self,
+        id: &str,
+    ) -> Option<mpsc::Sender<crate::handlers::frida::SessionCommand>> {
+        self.frida_sessions
+            .lock()
+            .expect("frida lock")
+            .get(id)
+            .map(|h| h.cmd_tx())
+    }
+
+    /// Drop a session from the registry, aborting its task.
+    pub fn frida_remove(&self, id: &str) {
+        if let Some(h) = self.frida_sessions.lock().expect("frida lock").remove(id) {
+            h.abort();
+        }
+    }
+
+    fn clear_frida_sessions(&self) {
+        let mut map = self.frida_sessions.lock().expect("frida lock");
+        for (_, h) in map.drain() {
+            h.abort();
+        }
     }
 
     /// A handle for pushing `event.*` messages to the connected client, or
@@ -136,6 +179,7 @@ struct Slot(Arc<Server>);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.clear_subscription();
+        self.0.clear_frida_sessions();
         self.0.clear_event_sink();
         self.0.gate.connection_closed();
         self.0.busy.store(false, Ordering::SeqCst);

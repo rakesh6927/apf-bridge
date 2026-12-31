@@ -50,6 +50,9 @@ pub struct AppState {
     frida_manifest: Option<String>,
     /// Test seam: PATH override for resolving `frida-ps` (None → process PATH).
     frida_ps_path_env: Option<std::ffi::OsString>,
+    /// Test seam: replace the Frida session driver command (`python3 <bundled
+    /// driver>`) with a fake. Production never sets this.
+    frida_driver: Option<Vec<String>>,
 }
 
 impl AppState {
@@ -62,7 +65,20 @@ impl AppState {
             frida_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
             frida_manifest: None,
             frida_ps_path_env: None,
+            frida_driver: None,
         }
+    }
+
+    /// Test seam: use `argv` as the Frida session driver command instead of
+    /// `python3 <bundled driver>`. Production never calls this.
+    pub fn with_frida_driver(mut self, argv: Vec<String>) -> Self {
+        self.frida_driver = Some(argv);
+        self
+    }
+
+    /// The Frida driver command override, if a test set one.
+    pub fn frida_driver_override(&self) -> Option<&[String]> {
+        self.frida_driver.as_deref()
     }
 
     /// Test seam: pin the PATH used for adb resolution instead of the

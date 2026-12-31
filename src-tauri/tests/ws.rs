@@ -117,9 +117,9 @@ async fn unknown_and_unimplemented_types_are_answered() {
     let mut c = connect(port, Some(TOKEN)).await;
     let unknown = call(&mut c, "future.feature", json!({})).await;
     assert_eq!(unknown["payload"]["code"], "unsupported");
-    // A known type this build does not implement yet (frida.*), with its
-    // required field so it parses and reaches the handler's unsupported arm.
-    let later = call(&mut c, "frida.detach", json!({ "session_id": "s" })).await;
+    // A known message type that is not a client request (a `*.result`) is also
+    // refused as unsupported, never mistaken for one.
+    let later = call(&mut c, "device.list.result", json!({})).await;
     assert_eq!(later["payload"]["code"], "unsupported");
 }
 
@@ -348,6 +348,154 @@ mod subscribe {
         let ack = call(&mut c, "device.unsubscribe", json!({})).await;
         assert_eq!(ack["type"], "device.unsubscribe.result");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(unix)]
+mod frida_over_ws {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    /// A fake Frida driver: announces a session, answers load/unload/detach,
+    /// and emits one script message on load. Stands in for the real Python
+    /// driver so the Bridge's session plumbing is testable with no device.
+    fn fake_driver() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("apf-ws-frida-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("driver.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             printf '{\"ev\":\"session\",\"pid\":4321,\"name\":\"com.example.app\"}\\n'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"op\":\"load\"'*) printf '{\"ev\":\"ok\",\"for\":\"load\"}\\n'; printf '{\"ev\":\"message\",\"script_id\":\"s1\",\"level\":\"send\",\"payload\":{\"hooked\":true},\"data\":null}\\n' ;;\n\
+                 *'\"op\":\"unload\"'*) printf '{\"ev\":\"ok\",\"for\":\"unload\"}\\n' ;;\n\
+                 *'\"op\":\"detach\"'*) printf '{\"ev\":\"ok\",\"for\":\"detach\"}\\n'; printf '{\"ev\":\"detached\",\"reason\":\"requested\"}\\n'; exit 0 ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        while std::process::Command::new(&script)
+            .arg("x").arg("attach").arg("pid").arg("1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_err_and(|e| e.raw_os_error() == Some(26))
+        {}
+        script
+    }
+
+    async fn client(gate: Arc<dyn ConsentGate>) -> (Client, PathBuf) {
+        let driver = fake_driver();
+        let app = AppState::new(TOKEN.into())
+            .with_adb_path_env("/nonexistent".into())
+            .with_frida_driver(vec!["/bin/sh".into(), driver.to_string_lossy().into_owned()]);
+        let c = connect(start(app, gate).await, Some(TOKEN)).await;
+        (c, driver)
+    }
+
+    async fn next_frame(c: &mut Client) -> Value {
+        let f = tokio::time::timeout(Duration::from_secs(5), c.next())
+            .await
+            .expect("a frame within 5s")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(f.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn attach_load_message_detach_full_lifecycle() {
+        let (mut c, dir) = client(Arc::new(AllowAll)).await;
+
+        // attach
+        let att = call(
+            &mut c,
+            "frida.attach",
+            json!({ "udid": "emulator-5554", "target": { "package": "com.example.app" } }),
+        )
+        .await;
+        assert_eq!(att["type"], "frida.attach.result");
+        assert_eq!(att["payload"]["pid"], 4321);
+        assert_eq!(att["payload"]["process_name"], "com.example.app");
+        let sid = att["payload"]["session_id"].as_str().unwrap().to_string();
+
+        // load → one result plus one message event (order not guaranteed)
+        c.send(Message::text(
+            json!({ "id": "req-l", "type": "frida.script.load",
+                    "payload": { "session_id": sid, "script_id": "s1", "source": "// js" } })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let a = next_frame(&mut c).await;
+        let b = next_frame(&mut c).await;
+        let frames = [a, b];
+        assert!(
+            frames.iter().any(|v| v["type"] == "frida.script.load.result"
+                && v["payload"]["loaded"] == true),
+            "expected a load result in {frames:?}"
+        );
+        let msg = frames
+            .iter()
+            .find(|v| v["type"] == "event.frida.message")
+            .expect("a frida message event");
+        assert_eq!(msg["id"], Value::Null);
+        assert_eq!(msg["payload"]["session_id"], sid);
+        assert_eq!(msg["payload"]["script_id"], "s1");
+        assert_eq!(msg["payload"]["payload"]["hooked"], true);
+
+        // detach → result plus a detached event
+        c.send(Message::text(
+            json!({ "id": "req-d", "type": "frida.detach", "payload": { "session_id": sid } })
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let a = next_frame(&mut c).await;
+        let b = next_frame(&mut c).await;
+        let frames = [a, b];
+        assert!(
+            frames.iter().any(|v| v["type"] == "frida.detach.result"
+                && v["payload"]["detached"] == true),
+            "expected a detach result in {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|v| v["type"] == "event.frida.detached"
+                && v["payload"]["session_id"] == sid),
+            "expected a detached event in {frames:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn attach_without_consent_is_refused() {
+        let (mut c, dir) = client(Arc::new(NoConsentUi)).await;
+        let r = call(
+            &mut c,
+            "frida.attach",
+            json!({ "udid": "d", "target": { "pid": 1 } }),
+        )
+        .await;
+        assert_eq!(r["payload"]["code"], "not_authorized");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn script_op_on_unknown_session_is_device_not_found() {
+        let (mut c, dir) = client(Arc::new(AllowAll)).await;
+        let r = call(
+            &mut c,
+            "frida.detach",
+            json!({ "session_id": "sess-does-not-exist" }),
+        )
+        .await;
+        assert_eq!(r["payload"]["code"], "device_not_found");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

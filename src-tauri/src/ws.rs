@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{header, HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -28,6 +29,14 @@ pub struct Server {
     pub gate: Arc<dyn ConsentGate>,
     busy: AtomicBool,
     cooldown: Mutex<HashMap<IpAddr, Instant>>,
+    /// Outbound server-pushed events (`event.*`) for the ONE connected client.
+    /// Set when a connection is accepted, cleared on close. Only one client is
+    /// ever connected (the `busy` slot), so a single slot is enough.
+    events: Mutex<Option<mpsc::UnboundedSender<Message>>>,
+    /// The `device.subscribe` hotplug poller for the current connection, if
+    /// any. Aborted on unsubscribe or disconnect so no poller outlives its
+    /// client.
+    subscription: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Server {
@@ -37,7 +46,44 @@ impl Server {
             gate,
             busy: AtomicBool::new(false),
             cooldown: Mutex::default(),
+            events: Mutex::default(),
+            subscription: Mutex::default(),
         })
+    }
+
+    /// A handle for pushing `event.*` messages to the connected client, or
+    /// `None` when nobody is connected. The sender is cloneable, so a
+    /// background poller can hold its own copy.
+    pub fn event_sender(&self) -> Option<mpsc::UnboundedSender<Message>> {
+        self.events.lock().expect("events lock").clone()
+    }
+
+    fn set_event_sink(&self, tx: mpsc::UnboundedSender<Message>) {
+        *self.events.lock().expect("events lock") = Some(tx);
+    }
+
+    fn clear_event_sink(&self) {
+        *self.events.lock().expect("events lock") = None;
+    }
+
+    /// Install the hotplug poller, aborting any previous one (a re-subscribe
+    /// replaces, never stacks).
+    pub fn set_subscription(&self, handle: JoinHandle<()>) {
+        if let Some(old) = self
+            .subscription
+            .lock()
+            .expect("subscription lock")
+            .replace(handle)
+        {
+            old.abort();
+        }
+    }
+
+    /// Stop the hotplug poller if one is running.
+    pub fn clear_subscription(&self) {
+        if let Some(old) = self.subscription.lock().expect("subscription lock").take() {
+            old.abort();
+        }
     }
 
     /// `None` when the upgrade request is authorized, else the close reason.
@@ -89,6 +135,8 @@ struct Slot(Arc<Server>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        self.0.clear_subscription();
+        self.0.clear_event_sink();
         self.0.gate.connection_closed();
         self.0.busy.store(false, Ordering::SeqCst);
     }
@@ -151,6 +199,12 @@ async fn connection(server: Arc<Server>, stream: TcpStream, peer: IpAddr) {
     }
     let _slot = Slot(server.clone());
 
+    // Server-pushed events (`event.device.changed`, `event.frida.*`, …) flow
+    // through this channel into the one sink below, interleaved with request
+    // replies. Cleared when the slot drops, so a late push is simply dropped.
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Message>();
+    server.set_event_sink(event_tx);
+
     let (mut sink, mut source) = socket.split();
     // Requests run concurrently (a pending consent card must not block
     // `device.list`). Dropping the set on disconnect cancels them all.
@@ -165,7 +219,7 @@ async fn connection(server: Arc<Server>, stream: TcpStream, peer: IpAddr) {
                 match frame {
                     Frame::Text(text) => {
                         let server = server.clone();
-                        tasks.spawn(async move { respond(&server, text.as_str()).await });
+                        tasks.spawn(async move { respond(server, text.as_str()).await });
                     }
                     Frame::Binary(_) => {
                         let e = ErrorBody::new(ErrorCode::BadRequest, "v1 is text frames only");
@@ -190,6 +244,11 @@ async fn connection(server: Arc<Server>, stream: TcpStream, peer: IpAddr) {
                     break;
                 }
             }
+            Some(event) = event_rx.recv() => {
+                if sink.send(Frame::text(encode(None, event))).await.is_err() {
+                    break;
+                }
+            }
             _ = &mut idle => break,
         }
     }
@@ -199,12 +258,12 @@ fn encode(id: Option<String>, message: Message) -> String {
     serde_json::to_string(&Envelope { id, message }).expect("v1 messages always serialize")
 }
 
-async fn respond(server: &Server, text: &str) -> String {
+async fn respond(server: Arc<Server>, text: &str) -> String {
     let (id, request) = match v1::parse_request(text) {
         Ok(ok) => ok,
         Err((id, error)) => return encode(id, Message::Error(error)),
     };
-    let reply = match handlers::handle(server, request).await {
+    let reply = match handlers::handle(&server, request).await {
         Ok(reply) => reply,
         Err(error) => Message::Error(error),
     };

@@ -117,8 +117,239 @@ async fn unknown_and_unimplemented_types_are_answered() {
     let mut c = connect(port, Some(TOKEN)).await;
     let unknown = call(&mut c, "future.feature", json!({})).await;
     assert_eq!(unknown["payload"]["code"], "unsupported");
-    let later = call(&mut c, "device.subscribe", json!({})).await;
+    // A known type this build does not implement yet (frida.*), with its
+    // required field so it parses and reaches the handler's unsupported arm.
+    let later = call(&mut c, "frida.detach", json!({ "session_id": "s" })).await;
     assert_eq!(later["payload"]["code"], "unsupported");
+}
+
+mod transport_http {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// A one-shot-per-connection HTTP/1.1 server: echoes the request body back,
+    /// or `pong` when the request had none. Returns its loopback port.
+    fn echo_server() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let mut content_length = 0usize;
+                let mut header_end = None;
+                loop {
+                    let n = match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                            for line in head.lines() {
+                                if let Some(v) = line.strip_prefix("content-length:") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_length {
+                            break;
+                        }
+                    }
+                }
+                let body = header_end.map(|he| buf[he..].to_vec()).unwrap_or_default();
+                let out = if body.is_empty() { b"pong".to_vec() } else { body };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    out.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&out);
+                let _ = s.flush();
+            }
+        });
+        port
+    }
+
+    const B64: base64::engine::general_purpose::GeneralPurpose =
+        base64::engine::general_purpose::STANDARD;
+
+    #[tokio::test]
+    async fn get_round_trips_status_headers_and_body() {
+        use base64::Engine;
+        let http_port = echo_server();
+        let mut c = connect(bare(Arc::new(AllowAll)).await, Some(TOKEN)).await;
+        let reply = call(
+            &mut c,
+            "transport.http",
+            json!({
+                "udid": "emulator-5554",
+                "method": "GET",
+                "url": format!("http://127.0.0.1:{http_port}/thing"),
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await;
+        assert_eq!(reply["type"], "transport.http.result");
+        assert_eq!(reply["payload"]["status"], 200);
+        assert_eq!(reply["payload"]["headers"]["content-type"], "text/plain");
+        assert_eq!(reply["payload"]["body_b64"], B64.encode("pong"));
+    }
+
+    #[tokio::test]
+    async fn post_body_is_sent_and_echoed() {
+        use base64::Engine;
+        let http_port = echo_server();
+        let mut c = connect(bare(Arc::new(AllowAll)).await, Some(TOKEN)).await;
+        let reply = call(
+            &mut c,
+            "transport.http",
+            json!({
+                "udid": "emulator-5554",
+                "method": "POST",
+                "url": format!("http://127.0.0.1:{http_port}/api"),
+                "headers": { "content-type": "application/json" },
+                "body_b64": B64.encode("{\"k\":1}"),
+                "timeout_ms": 10_000,
+            }),
+        )
+        .await;
+        assert_eq!(reply["payload"]["status"], 200);
+        assert_eq!(reply["payload"]["body_b64"], B64.encode("{\"k\":1}"));
+    }
+
+    #[tokio::test]
+    async fn without_consent_no_request_is_made() {
+        let mut c = connect(bare(Arc::new(NoConsentUi)).await, Some(TOKEN)).await;
+        let reply = call(
+            &mut c,
+            "transport.http",
+            json!({
+                "udid": "emulator-5554",
+                "method": "GET",
+                "url": "http://127.0.0.1:1/never",
+                "timeout_ms": 5_000,
+            }),
+        )
+        .await;
+        assert_eq!(reply["payload"]["code"], "not_authorized");
+        assert_eq!(reply["payload"]["details"]["reason"], "consent_unavailable");
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_are_rejected_before_any_consent() {
+        let mut c = connect(bare(Arc::new(AllowAll)).await, Some(TOKEN)).await;
+        let base = |extra: Value| {
+            let mut m = json!({
+                "udid": "d", "method": "GET",
+                "url": "http://x/", "timeout_ms": 5_000,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            m
+        };
+        // non-http scheme
+        let r = call(&mut c, "transport.http", base(json!({ "url": "file:///etc/passwd" }))).await;
+        assert_eq!(r["payload"]["code"], "bad_request");
+        // bad method
+        let r = call(&mut c, "transport.http", base(json!({ "method": "G E T" }))).await;
+        assert_eq!(r["payload"]["code"], "bad_request");
+        // zero timeout
+        let r = call(&mut c, "transport.http", base(json!({ "timeout_ms": 0 }))).await;
+        assert_eq!(r["payload"]["code"], "bad_request");
+        // invalid base64 body
+        let r = call(&mut c, "transport.http", base(json!({ "body_b64": "!!!!" }))).await;
+        assert_eq!(r["payload"]["code"], "bad_request");
+    }
+}
+
+#[cfg(unix)]
+mod subscribe {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    /// A fake adb reporting one online device, so `device.list` (and thus the
+    /// hotplug poller) sees it.
+    fn shim() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("apf-ws-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let adb = dir.join("adb");
+        std::fs::write(
+            &adb,
+            "#!/bin/sh\n\
+             if [ \"$1\" = devices ]; then \
+               printf 'List of devices attached\\nemulator-5554          device product:sdk model:Pixel device:generic transport_id:1\\n'; exit 0; fi\n\
+             if [ \"$3\" = shell ]; then echo Pixel; exit 0; fi\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        while std::process::Command::new(&adb)
+            .output()
+            .is_err_and(|e| e.raw_os_error() == Some(26))
+        {}
+        dir
+    }
+
+    async fn next_frame(c: &mut Client) -> Value {
+        let f = tokio::time::timeout(Duration::from_secs(5), c.next())
+            .await
+            .expect("a frame within 5s")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(f.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn subscribe_pushes_connected_then_unsubscribe_acks() {
+        let dir = shim();
+        let app = AppState::new(TOKEN.into()).with_adb_path_env(dir.clone().into());
+        // subscribe/list touch no consent-gated op, so NoConsentUi is fine.
+        let port = start(app, Arc::new(NoConsentUi)).await;
+        let mut c = connect(port, Some(TOKEN)).await;
+
+        c.send(Message::text(
+            json!({ "id": "req-1", "type": "device.subscribe", "payload": {} }).to_string(),
+        ))
+        .await
+        .unwrap();
+
+        // Exactly two frames follow (order not guaranteed): the result and one
+        // `connected` event. After that the poller is quiet (2 s default).
+        let f1 = next_frame(&mut c).await;
+        let f2 = next_frame(&mut c).await;
+        let frames = [f1, f2];
+        assert!(
+            frames.iter().any(|v| v["type"] == "device.subscribe.result"),
+            "expected a subscribe result, got {frames:?}"
+        );
+        let event = frames
+            .iter()
+            .find(|v| v["type"] == "event.device.changed")
+            .expect("a device.changed event");
+        assert_eq!(event["id"], Value::Null); // events carry no id
+        assert_eq!(event["payload"]["change"], "connected");
+        assert_eq!(event["payload"]["device"]["udid"], "emulator-5554");
+
+        // No device change since, so unsubscribe's result is the next frame.
+        let ack = call(&mut c, "device.unsubscribe", json!({})).await;
+        assert_eq!(ack["type"], "device.unsubscribe.result");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(unix)]
